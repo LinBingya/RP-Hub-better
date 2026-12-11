@@ -996,11 +996,9 @@
                                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="m21 21-5-5m2-6a7 7 0 11-14 0 7 7 0 0114 0z"></path>
                                 </svg>
                                 <input :value="searchQuery" @input="$emit('update:search-query', $event.target.value)" type="text" aria-label="搜索模型"
-                                    autocomplete="off" spellcheck="false" :placeholder="target === 'memoryEmbeddingModel' ? '仅显示向量模型' : '搜索模型名称…'"
-                                    :readonly="target === 'memoryEmbeddingModel'"
-                                    :title="target === 'memoryEmbeddingModel' ? '仅显示 embedding 模型' : ''"
+                                    autocomplete="off" spellcheck="false" :placeholder="target === 'memoryEmbeddingModel' ? '搜索向量模型（留空默认筛选常见向量模型）…' : '搜索模型名称…'"
                                     class="h-11 w-full min-w-0 rounded-xl border border-gray-200 bg-gray-50 py-2 pl-11 pr-11 text-base text-gray-800 placeholder-gray-400 transition-colors focus:border-primary-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-primary-100 sm:text-sm">
-                                <button v-if="searchQuery && target !== 'memoryEmbeddingModel'" type="button" @click="$emit('update:search-query', '')"
+                                <button v-if="searchQuery" type="button" @click="$emit('update:search-query', '')"
                                     aria-label="清空搜索" class="absolute right-0 top-0 flex h-11 w-11 items-center justify-center rounded-xl text-gray-400 hover:text-gray-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary-500">
                                     <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-width="2" d="m6 6 12 12M6 18 18 6"></path></svg>
                                 </button>
@@ -1242,9 +1240,11 @@
             preset: { type: Object, required: true },
             editing: Boolean,
             roleOptions: { type: Array, default: () => [] },
-            roleLabel: { type: String, default: '' }
+            roleLabel: { type: String, default: '' },
+            nameReadonly: { type: Boolean, default: false },
+            canRestore: { type: Boolean, default: false }
         },
-        emits: ['close', 'save', 'update:name', 'update:role', 'update:content'],
+        emits: ['close', 'save', 'restore', 'update:name', 'update:role', 'update:content'],
         template: `
             <modal-shell :show="show" overlay-class="z-50 p-2 md:p-3"
                 panel-class="bg-white rounded-2xl border border-gray-200 w-full max-w-2xl flex flex-col shadow-2xl max-h-[94vh] overflow-hidden">
@@ -1263,7 +1263,8 @@
                         <div>
                             <label class="block text-xs font-bold text-gray-500 uppercase tracking-wide mb-1.5">预设名称</label>
                             <input :value="preset.name" @input="$emit('update:name', $event.target.value)" type="text"
-                                class="w-full bg-white border border-gray-200 rounded-xl px-4 py-2.5 text-gray-800 focus:ring-2 focus:ring-primary-500 focus:border-primary-500 focus:outline-none transition-all shadow-sm font-medium" placeholder="例如：沉浸式叙事">
+                                :readonly="nameReadonly" :disabled="nameReadonly"
+                                :class="['w-full bg-white border border-gray-200 rounded-xl px-4 py-2.5 text-gray-800 focus:ring-2 focus:ring-primary-500 focus:border-primary-500 focus:outline-none transition-all shadow-sm font-medium', nameReadonly ? 'opacity-65 cursor-not-allowed bg-gray-100' : '']" placeholder="例如：沉浸式叙事">
                         </div>
                         <div>
                             <label class="block text-xs font-bold text-gray-500 uppercase tracking-wide mb-1.5">注入位置</label>
@@ -1278,12 +1279,20 @@
                                 class="w-full bg-white border border-gray-200 rounded-xl px-4 py-3 text-gray-800 focus:ring-2 focus:ring-primary-500 focus:border-primary-500 focus:outline-none text-sm shadow-inner leading-relaxed resize-y min-h-[200px]" placeholder="在此输入预设内容..."></textarea>
                         </div>
                     </div>
-                    <div class="p-4 md:p-5 border-t border-gray-100 flex justify-end space-x-3 bg-gray-50/80 backdrop-blur-sm flex-shrink-0">
-                        <button @click="$emit('close')" class="modal-secondary-button">取消</button>
-                        <button @click="$emit('save')" class="modal-primary-button">
-                            <svg class="w-4 h-4 mr-1.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"></path></svg>
-                            保存预设
-                        </button>
+                    <div class="p-4 md:p-5 border-t border-gray-100 flex items-center justify-between gap-3 bg-gray-50/80 backdrop-blur-sm flex-shrink-0">
+                        <div>
+                            <button v-if="canRestore" type="button" @click="$emit('restore')"
+                                class="px-3.5 py-2 rounded-xl border border-amber-200 bg-amber-50 text-xs font-semibold text-amber-700 hover:bg-amber-100 transition-colors">
+                                恢复原文
+                            </button>
+                        </div>
+                        <div class="flex items-center space-x-3">
+                            <button @click="$emit('close')" class="modal-secondary-button">取消</button>
+                            <button @click="$emit('save')" class="modal-primary-button">
+                                <svg class="w-4 h-4 mr-1.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"></path></svg>
+                                保存预设
+                            </button>
+                        </div>
                     </div>
             </modal-shell>`
     };
