@@ -91,6 +91,8 @@
 
     const cleanGeminiModelId = (model) => String(model || '').trim().replace(/^models\//i, '');
 
+    const GEMINI_SKIP_THOUGHT_SIGNATURE = 'skip_thought_signature_validator';
+
     const buildUserInputToolMessages = (text, callId) => [
         {
             role: 'assistant',
@@ -98,7 +100,8 @@
             tool_calls: [{
                 id: callId,
                 type: 'function',
-                function: { name: 'read_user_input', arguments: '{}' }
+                function: { name: 'read_user_input', arguments: '{}' },
+                extra_content: { google: { thought_signature: GEMINI_SKIP_THOUGHT_SIGNATURE } }
             }]
         },
         {

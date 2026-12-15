@@ -515,7 +515,8 @@
         template: `
             <div class="secret-input" @focusout="hideOnLeave">
                 <input :value="modelValue" @input="$emit('update:modelValue', $event.target.value)"
-                    :type="visible ? 'text' : 'password'" :placeholder="placeholder" :class="inputClass" spellcheck="false">
+                    :type="visible ? 'text' : 'password'" :placeholder="placeholder" :class="inputClass"
+                    autocomplete="new-password" spellcheck="false">
                 <div class="secret-input__actions">
                     <button type="button" @mousedown.prevent @click="copy" :disabled="!modelValue"
                         :title="copied ? '已复制' : '复制'" :aria-label="copied ? '已复制' : '复制'">
