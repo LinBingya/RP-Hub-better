@@ -2,8 +2,16 @@ const { createApp, ref, reactive, computed, onMounted, onBeforeUnmount, watch, n
 const { useTokenUsage } = window.RPHubComposables;
 const { createMessageRenderer } = window.RPHubMessageRenderer;
 const { AppNavigation } = window.RPHubLayoutComponents;
-const { requestChatCompletion, requestJson } = window.RPHubApiClient;
-const { buildApiEndpoint, buildUserInputToolMessages } = window.RPHubApiUtils;
+const { requestChatCompletion, requestJson, requestModels, requestEmbeddings } = window.RPHubApiClient;
+const {
+    buildApiEndpoint,
+    buildGeminiApiRoot,
+    buildOpenAiApiRoot,
+    buildUserInputToolMessages,
+    normalizeApiFormat,
+    normalizeProtocolBaseUrl,
+    resolveApiProtocol
+} = window.RPHubApiUtils;
 const {
     ActionConfirmModal,
     ActiveToolEditorModal,
@@ -602,7 +610,9 @@ const app = createApp({
                 key: '',
                 model: '',
                 count: 2,
-                instruction: ''
+                instruction: '',
+                reasoningEffort: 'low',
+                maxTokens: 16384
             },
             presetGroupMeta: {
                 migrated: false,
@@ -612,10 +622,32 @@ const app = createApp({
                 states: { '默认': {}, '柳贯一 RP 预设': {} },
                 originals: {}
             },
+            githubSync: {
+                owner: '',
+                repo: '',
+                branch: 'main',
+                token: '',
+                baselines: {}
+            },
             qualityModel: DEFAULT_API_CONFIG.qualityModel,
             balancedModel: DEFAULT_API_CONFIG.balancedModel,
             fastModel: DEFAULT_API_CONFIG.fastModel
         });
+        const normalizeGithubSyncSettings = () => {
+            const raw = settings.githubSync && typeof settings.githubSync === 'object' && !Array.isArray(settings.githubSync)
+                ? settings.githubSync
+                : {};
+            const baselines = raw.baselines && typeof raw.baselines === 'object' && !Array.isArray(raw.baselines)
+                ? raw.baselines
+                : {};
+            settings.githubSync = {
+                owner: String(raw.owner || '').trim(),
+                repo: String(raw.repo || '').trim(),
+                branch: String(raw.branch || 'main').trim() || 'main',
+                token: String(raw.token || '').trim(),
+                baselines
+            };
+        };
         const v5UnsupportedImageStyles = new Set(['r18', 'lolita25d', 'anime']);
         const availableImageStyleOptions = computed(() => settings.imageModel === 'nai-diffusion-5-full'
             ? imageStyleOptions.filter(option => !v5UnsupportedImageStyles.has(option.value))
@@ -745,7 +777,8 @@ const app = createApp({
                         id,
                         name: String(item.name || '').trim() || `自定义站点 ${idx + 1}`,
                         apiUrl: String(item.apiUrl || '').trim(),
-                        icon: ''
+                        icon: '',
+                        apiFormat: normalizeApiFormat(item.apiFormat)
                     };
                 });
 
@@ -759,7 +792,8 @@ const app = createApp({
                         id: legacyId,
                         name: '自定义站点 1',
                         apiUrl: legacyUrl,
-                        icon: ''
+                        icon: '',
+                        apiFormat: 'auto'
                     });
                     if (legacyKey) settings.apiProviderKeys[legacyId] = legacyKey;
                     if (settings.apiProviderId === 'custom') settings.apiProviderId = legacyId;
@@ -835,13 +869,19 @@ const app = createApp({
             if (closeQuickPanelDropdown) showQuickApiProviderSelector.value = false;
             if (toast) showToast(`已切换 API 站：${target.name}`, 'success');
         };
+        const apiFormatOptions = [
+            { value: 'auto', label: '自动识别（推荐）' },
+            { value: 'openai', label: 'OpenAI 兼容' },
+            { value: 'gemini', label: 'Google Gemini 原生' }
+        ];
         const addCustomApiProvider = () => {
             const nextNum = settings.customApiProviders.length + 1;
             const newProvider = {
                 id: `custom-api-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
                 name: `自定义站点 ${nextNum}`,
                 apiUrl: '',
-                icon: ''
+                icon: '',
+                apiFormat: 'auto'
             };
             settings.customApiProviders.push(newProvider);
             settings.apiProviderKeys[newProvider.id] = '';
@@ -910,7 +950,8 @@ const app = createApp({
         );
         const buildSanitizedWorkshopSettings = () => {
             const clone = JSON.parse(JSON.stringify(settings));
-            // [P0-2] 剔除新增独立槽位密钥、副模型密钥及非当前激活自定义站密钥，不扩大外传面。
+            // [P0-2 / M4] 剔除新增独立槽位密钥、副模型密钥、GitHub 私有云配置及非当前激活自定义站密钥，不扩大外传面。
+            delete clone.githubSync;
             delete clone.uiTemplateApiKey;
             delete clone.uiTemplateApiUrl;
             delete clone.uiTemplateProviderId;
@@ -1777,17 +1818,15 @@ const app = createApp({
             saveStoredValue: setStoredValue,
             toast: (...args) => showToast(...args)
         });
-        // 后台任务可各自绑定已配置站点或手填地址/Key；手填留空则跟随主对话站（兼容 M1 旧配置）。
-        const normalizeApiBaseUrl = (url) => {
-            const trimmed = String(url || '').trim().replace(/\/+$/, '');
-            return trimmed ? (/\/v1$/i.test(trimmed) ? trimmed : `${trimmed}/v1`) : '';
-        };
+        // 后台任务可各自绑定已配置站点或手填地址/Key；手填留空则跟随主对话站（兼容 M1 旧配置与 M6 多协议）。
+        const normalizeApiBaseUrl = (url) => buildOpenAiApiRoot(url);
+        const getMainApiFormat = () => normalizeApiFormat(selectedApiProvider.value?.apiFormat);
         const channelProviderOptions = computed(() => [
             { value: '', label: '跟随主 API / 手动填写' },
             ...apiProviderOptions.map(p => ({ value: p.id, label: `${p.name} · ${p.apiUrl}` })),
             ...(Array.isArray(settings.customApiProviders) ? settings.customApiProviders : []).map(p => ({
                 value: p.id,
-                label: `${p.name || p.id}${p.apiUrl ? ' · ' + p.apiUrl : ''}`
+                label: `${p.name || p.id}${p.apiUrl ? ' · ' + p.apiUrl : ''}${p.apiFormat === 'gemini' ? ' [Gemini原生]' : (p.apiFormat === 'openai' ? ' [OpenAI]' : '')}`
             }))
         ]);
         const independentImageProviderOptions = computed(() => [
@@ -1800,42 +1839,68 @@ const app = createApp({
             if (!id) return null;
             const provider = getApiProviderById(id);
             if (!provider) return null;
+            const apiFormat = normalizeApiFormat(provider.apiFormat);
+            const url = String(provider.apiUrl || '').trim();
             return {
                 id: provider.id,
                 name: provider.name || provider.id,
-                url: String(provider.apiUrl || '').trim(),
-                key: String(settings.apiProviderKeys?.[provider.id] || '').trim()
+                url,
+                key: String(settings.apiProviderKeys?.[provider.id] || '').trim(),
+                apiFormat,
+                protocol: resolveApiProtocol(url, apiFormat)
             };
+        };
+        const resolveApiChannelConfig = ({ rawUrl = '', apiKey = '', apiFormat = 'auto', boundProvider = null } = {}) => {
+            const cleanUrl = String(rawUrl || '').trim();
+            const cleanKey = String(apiKey || '').trim();
+            const normFormat = normalizeApiFormat(boundProvider ? boundProvider.apiFormat : apiFormat);
+            const protocol = resolveApiProtocol(cleanUrl, normFormat);
+            const baseUrl = cleanUrl ? normalizeProtocolBaseUrl(cleanUrl, normFormat) : '';
+            return { apiUrl: cleanUrl, baseUrl, rawUrl: cleanUrl, apiKey: cleanKey, apiFormat: normFormat, protocol, boundProvider };
         };
         const getSlotApi = (kind) => {
             const mainUrl = String(settings.apiUrl || '').trim();
             const mainKey = String(settings.apiKey || '').trim();
+            const mainFormat = getMainApiFormat();
             if (kind === 'summary') {
                 const bound = resolveChannelApi(memorySettings.summaryProviderId);
                 // [P0-1] 显式绑定站点时 URL 与 Key 严格成对来自该站，绝不回落主站 Key。
-                if (bound) return { apiUrl: bound.url, apiKey: bound.key, boundProvider: bound };
-                return {
-                    apiUrl: String(memorySettings.summaryApiUrl || '').trim() || mainUrl,
-                    apiKey: String(memorySettings.summaryApiKey || '').trim() || mainKey,
+                if (bound) return resolveApiChannelConfig({ rawUrl: bound.url, apiKey: bound.key, apiFormat: bound.apiFormat, boundProvider: bound });
+                const manualUrl = String(memorySettings.summaryApiUrl || '').trim();
+                const manualKey = String(memorySettings.summaryApiKey || '').trim();
+                return resolveApiChannelConfig({
+                    rawUrl: manualUrl || mainUrl,
+                    apiKey: manualKey || mainKey,
+                    apiFormat: manualUrl ? 'auto' : mainFormat,
                     boundProvider: null
-                };
+                });
             }
             if (kind === 'ui_template') {
                 const bound = resolveChannelApi(settings.uiTemplateProviderId);
-                if (bound) return { apiUrl: bound.url, apiKey: bound.key, boundProvider: bound };
-                return {
-                    apiUrl: String(settings.uiTemplateApiUrl || '').trim() || mainUrl,
-                    apiKey: String(settings.uiTemplateApiKey || '').trim() || mainKey,
+                if (bound) return resolveApiChannelConfig({ rawUrl: bound.url, apiKey: bound.key, apiFormat: bound.apiFormat, boundProvider: bound });
+                const manualUrl = String(settings.uiTemplateApiUrl || '').trim();
+                const manualKey = String(settings.uiTemplateApiKey || '').trim();
+                return resolveApiChannelConfig({
+                    rawUrl: manualUrl || mainUrl,
+                    apiKey: manualKey || mainKey,
+                    apiFormat: manualUrl ? 'auto' : mainFormat,
                     boundProvider: null
-                };
+                });
             }
-            return { apiUrl: mainUrl, apiKey: mainKey, boundProvider: null };
+            return resolveApiChannelConfig({ rawUrl: mainUrl, apiKey: mainKey, apiFormat: mainFormat, boundProvider: null });
         };
         const requestTrackedChatCompletion = (options, type) => {
-            const { apiUrl, apiKey } = getSlotApi(type === 'summary' || type === 'ui_template' ? type : 'chat');
-            const request = { url: buildApiEndpoint(apiUrl, 'chat/completions'), apiKey, ...options };
+            const { apiUrl, baseUrl, apiKey, apiFormat, protocol } = getSlotApi(type === 'summary' || type === 'ui_template' ? type : 'chat');
+            const request = {
+                url: protocol === 'gemini' ? baseUrl : buildApiEndpoint(apiUrl, 'chat/completions'),
+                baseUrl: apiUrl,
+                apiFormat,
+                protocol,
+                apiKey,
+                ...options
+            };
             return requestChatCompletion({ ...request, onUsage: (usage, metrics) => recordApiUsage(usage, {
-                type, model: request.model, apiUrl, apiKey: request.apiKey, ...metrics
+                type, model: request.model, apiUrl, apiFormat, protocol, apiKey: request.apiKey, ...metrics
             }) });
         };
         const {
@@ -2057,10 +2122,9 @@ const app = createApp({
 
         const flushPendingChatHistorySave = async () => {
             if (chatHistorySaveTimer) {
-                await saveChatHistoryNow();
-                return;
+                return await saveChatHistoryNow();
             }
-            await chatHistorySaveQueue;
+            return await chatHistorySaveQueue;
         };
 
         const saveMemorySettingsNow = async () => {
@@ -2083,40 +2147,49 @@ const app = createApp({
             await setStoredValue('characters', unwrapForStorage(characters.value), { clone: false });
         };
 
-        const saveData = async (options = {}) => {
+        let pendingCharacterUuidMigrations = [];
+
+        const saveDataOrThrow = async (options = {}) => {
             const { saveMemories = true, saveCharacters = true } = options;
+            if (!getMainDb()) await initDB();
+            settings.contextSize = MAX_CONTEXT_SIZE;
+            normalizeActiveToolAggressivenessSettings();
+            if (saveCharacters) await saveCharactersNow();
+            await setStoredValue('settings', settings);
+            await setStoredValue('presets', presets.value);
+            await setStoredValue('regex', regexScripts.value);
+            await setStoredValue('global_regex', globalRegexScripts.value);
+            await setStoredValue('worldinfo', worldInfo.value);
+            await setStoredValue('global_worldinfo', globalWorldInfo.value);
+            await setStoredValue('worldinfo_settings', worldInfoSettings);
+            await setStoredValue('global_ui_templates', globalUiTemplates.value);
+            await setStoredValue('active_tools', normalizeActiveTools(), { clone: false });
+            // 守卫：初始化完成前不写入用户/记忆数据，防止默认值覆盖服务端已有数据
+            if (_initComplete) {
+                await setStoredValue('user', user);
+                await setStoredValue('user_profiles', JSON.parse(JSON.stringify(userProfiles.value)));
+                if (activeProfileId.value) await setStoredValue('active_profile_id', activeProfileId.value);
+            }
+
+            // Save Chat State
+            if (currentCharacterIndex.value >= 0) {
+                await setStoredValue('last_active_char', currentCharacterIndex.value);
+                const chatOk = await saveChatHistoryNow();
+                if (chatOk === false && getCurrentStoryBranchScopeId()) {
+                    throw new Error('聊天记录保存失败，已中止操作');
+                }
+            }
+
+            // Save Memory State
+            await saveMemorySettingsNow();
+            if (saveMemories) {
+                await saveClassicMemoriesNow();
+            }
+        };
+
+        const saveData = async (options = {}) => {
             try {
-                if (!getMainDb()) await initDB();
-                settings.contextSize = MAX_CONTEXT_SIZE;
-                normalizeActiveToolAggressivenessSettings();
-                if (saveCharacters) await saveCharactersNow();
-                await setStoredValue('settings', settings);
-                await setStoredValue('presets', presets.value);
-                await setStoredValue('regex', regexScripts.value);
-                await setStoredValue('global_regex', globalRegexScripts.value);
-                await setStoredValue('worldinfo', worldInfo.value);
-                await setStoredValue('global_worldinfo', globalWorldInfo.value);
-                await setStoredValue('worldinfo_settings', worldInfoSettings);
-                await setStoredValue('global_ui_templates', globalUiTemplates.value);
-                await setStoredValue('active_tools', normalizeActiveTools(), { clone: false });
-                // 守卫：初始化完成前不写入用户/记忆数据，防止默认值覆盖服务端已有数据
-                if (_initComplete) {
-                    await setStoredValue('user', user);
-                    await setStoredValue('user_profiles', JSON.parse(JSON.stringify(userProfiles.value)));
-                    if (activeProfileId.value) await setStoredValue('active_profile_id', activeProfileId.value);
-                }
-
-                // Save Chat State
-                if (currentCharacterIndex.value >= 0) {
-                    await setStoredValue('last_active_char', currentCharacterIndex.value);
-                    await saveChatHistoryNow();
-                }
-
-                // Save Memory State
-                await saveMemorySettingsNow();
-                if (saveMemories) {
-                    await saveClassicMemoriesNow();
-                }
+                await saveDataOrThrow(options);
             } catch (e) {
                 console.error('Save failed:', e);
                 if (e.name === 'QuotaExceededError') {
@@ -2148,6 +2221,7 @@ const app = createApp({
         // Auto-save memory settings when changed (debounced to avoid lag on slider drag)
         let _memorySettingsSaveTimer = null;
         watch(memorySettings, () => {
+            if (!_initComplete || suspendGlobalAutoSave) return;
             clearTimeout(_memorySettingsSaveTimer);
             _memorySettingsSaveTimer = setTimeout(() => {
                 saveMemorySettingsNow().catch(e => console.error('Save memory settings failed:', e));
@@ -2167,13 +2241,20 @@ const app = createApp({
                         if (!char.uuid) {
                             char.uuid = generateUUID();
                             migrated = true;
-                            // Try to migrate old index-based chat history to UUID-based
-                            getScopedStoredValue('chat', index).then(oldChat => {
+                            // Try to migrate old index-based chat history to UUID-based (track promise for backup sync)
+                            const migrationTask = (async () => {
+                                const oldChat = await getScopedStoredValue('chat', index);
                                 if (oldChat) {
-                                    setScopedStoredValue('chat', char.uuid, oldChat);
-                                    deleteScopedStoredValue('chat', index); // Clean up old key
+                                    await setScopedStoredValue('chat', char.uuid, oldChat);
+                                    await deleteScopedStoredValue('chat', index);
                                 }
-                            }).catch(() => { });
+                                const oldMem = await getScopedStoredValue('classic_memories', index);
+                                if (oldMem) {
+                                    await setScopedStoredValue('classic_memories', char.uuid, oldMem);
+                                    await deleteScopedStoredValue('classic_memories', index);
+                                }
+                            })().catch(err => console.warn('Legacy character migration warning:', err));
+                            pendingCharacterUuidMigrations.push(migrationTask);
                         }
                         if (!char.createdAt) {
                             // Use a slightly offset timestamp based on index to preserve some order for old cards
@@ -2225,6 +2306,7 @@ const app = createApp({
                 settings.stream = true;
                 normalizeActiveToolAggressivenessSettings();
                 normalizeIndependentImage();
+                normalizeGithubSyncSettings();
 
                 const savedPresets = await getStoredValue('presets');
                 if (savedPresets) presets.value = savedPresets.map(normalizePreset);
@@ -2725,13 +2807,164 @@ const app = createApp({
         const INDEPENDENT_IMAGE_TIMEOUT_MS = 120_000;
         const INDEPENDENT_IMAGE_MODELS_TIMEOUT_MS = 20_000;
         const INDEPENDENT_IMAGE_MAX_PROMPT_LEN = 2500;
+        const INDEPENDENT_IMAGE_MAX_TOKENS_DEFAULT = 16384;
+        const INDEPENDENT_IMAGE_MAX_TOKENS_MIN = 1024;
+        const INDEPENDENT_IMAGE_MAX_TOKENS_MAX = 65536;
+        const INDEPENDENT_IMAGE_ALLOWED_REASONING = new Set(['', 'none', 'low', 'medium', 'high']);
         const independentImageCountOptions = [1, 2, 3, 4, 5, 6, 7, 8].map(n => ({ value: n, label: `${n} 张` }));
+        const independentImageReasoningOptions = [
+            { value: '', label: '不传（跟随模型默认）' },
+            { value: 'none', label: '关闭' },
+            { value: 'low', label: '低（Low，推荐）' },
+            { value: 'medium', label: '中（Medium）' },
+            { value: 'high', label: '高（High）' }
+        ];
         const independentImageBusyIndex = ref(-1);
         const independentImageModelsLoading = ref(false);
         let independentImageTaskSeq = 0;
         let independentImageAbortController = null;
         let independentImageModelsSeq = 0;
         let independentImageModelsAbortController = null;
+
+        // [M5] 副模型推理强度与最大输出 Token 统一归一化纯函数（严格保留显式 '' 与 0）
+        const normalizeIndependentImageReasoningEffort = (rawValue) => {
+            if (rawValue === undefined || rawValue === null) return 'low';
+            if (typeof rawValue === 'string') {
+                const trimmed = rawValue.trim();
+                if (INDEPENDENT_IMAGE_ALLOWED_REASONING.has(trimmed)) return trimmed;
+            }
+            return 'low';
+        };
+
+        const normalizeIndependentImageMaxTokens = (rawValue) => {
+            if (rawValue === undefined || rawValue === null) return INDEPENDENT_IMAGE_MAX_TOKENS_DEFAULT;
+            if (rawValue === '' || rawValue === 0) return 0;
+            if (typeof rawValue === 'string') {
+                const trimmed = rawValue.trim();
+                if (trimmed === '' || trimmed === '0') return 0;
+            }
+            const n = Number(rawValue);
+            if (Number.isFinite(n) && n > 0) {
+                return Math.max(INDEPENDENT_IMAGE_MAX_TOKENS_MIN, Math.min(INDEPENDENT_IMAGE_MAX_TOKENS_MAX, Math.round(n)));
+            }
+            return INDEPENDENT_IMAGE_MAX_TOKENS_DEFAULT;
+        };
+
+        const normalizeIndependentImageMaxTokensInput = () => {
+            if (!settings.independentImage || typeof settings.independentImage !== 'object') return;
+            settings.independentImage.maxTokens = normalizeIndependentImageMaxTokens(settings.independentImage.maxTokens);
+        };
+
+        const shouldRetryIndependentImageWithoutReasoning = (error, sentReasoningEffort) => {
+            if (!sentReasoningEffort) return false;
+            if (error?.thinkingConfigRetried) return false;
+            if (error?.status !== 400) return false;
+            const param = String(error?.errorParam || '').trim();
+            const code = String(error?.errorCode || '').trim().toLowerCase();
+            const codeTokens = new Set(code.split(/[^a-z0-9]+/).filter(Boolean));
+            const msg = String(error?.message || '');
+            const msgLower = msg.toLowerCase();
+            // 1) 结构化参数明确指向其他字段（如 max_tokens）时绝不误重试
+            if (param && !/^(?:reasoning_effort|reasoningEffort)$/i.test(param)) return false;
+            // 2) 错误码（拆分隔符）或正文明确指向缺失/必填/余额额度问题时，删除参数无助于恢复，绝不重试
+            if (codeTokens.has('missing') || codeTokens.has('required') || codeTokens.has('insufficient') || codeTokens.has('quota')) {
+                return false;
+            }
+            if (/(?:missing\s+(?:required\s+)?(?:parameter|field|value)|is\s+required|must\s+be\s+provided|cannot\s+be\s+empty|insufficient\s+(?:credits|quota|balance))/i.test(msgLower)) {
+                return false;
+            }
+            const specificIncompatibleCode = code !== 'invalid_request_error'
+                && (codeTokens.has('unsupported') || codeTokens.has('unknown') || codeTokens.has('unrecognized')
+                    || codeTokens.has('extra') || code === 'invalid_value' || code === 'invalid_parameter');
+            const incompatiblePhraseRe = /(?:\b(?:unsupported|unknown|unrecognized|extra_forbidden|not\s+supported|not\s+allowed|unexpected|not\s+permitted)\b|\binvalid\s+(?:value|parameter|field|option|argument|reasoning_effort|reasoningEffort)\b|不支持)/i;
+            // 3) 结构化 param 明确指向 reasoning_effort 时，须有明确不兼容码或短语（通用 invalid_request_error 不单独成立）
+            if (/^(?:reasoning_effort|reasoningEffort)$/i.test(param)) {
+                return specificIncompatibleCode || incompatiblePhraseRe.test(msg);
+            }
+            // 4) 无结构化 param 时，必须在同一短句内同时指向 reasoning_effort 且明确描述参数不兼容
+            const clauses = msg.split(/[.!?。！？;\n]+/).map(s => s.trim()).filter(Boolean);
+            return clauses.some(clause => (
+                /\b(?:reasoning_effort|reasoningEffort)\b/.test(clause)
+                && !/\bmax_tokens\b/i.test(clause)
+                && incompatiblePhraseRe.test(clause)
+            ));
+        };
+
+        // [M5 P0] 外部请求错误仅使用本地固定文案与数字状态码，绝不回显服务端错误原文（防止中转站回显鉴权或正文进入日志/Toast）
+        const formatSafeIndependentImageErrorMessage = (error) => {
+            const status = Number.isInteger(error?.status) ? error.status : 0;
+            if (status > 0) {
+                if (status === 401 || status === 403) {
+                    return `副模型接口鉴权失败（HTTP ${status}），请检查站点密钥或权限`;
+                }
+                if (status === 404) {
+                    return '副模型接口地址或模型不存在（HTTP 404），请检查接口地址与模型名';
+                }
+                if (status === 429) {
+                    return '副模型接口请求过于频繁或额度不足（HTTP 429），请稍后重试';
+                }
+                if (status === 400) {
+                    const param = String(error?.errorParam || '').trim();
+                    const rawMsg = String(error?.message || '');
+                    if (param === 'max_tokens' || /\bmax_tokens\b/i.test(rawMsg)) {
+                        return '副模型接口拒绝了输出长度参数（HTTP 400），可尝试将副模型最大输出 Token 设为 0';
+                    }
+                    if (/^(?:reasoning_effort|reasoningEffort)$/i.test(param) || /\b(?:reasoning_effort|reasoningEffort)\b/.test(rawMsg)) {
+                        return '副模型接口拒绝了推理强度参数（HTTP 400），可尝试将推理强度改为「不传」';
+                    }
+                    return '副模型接口请求参数错误（HTTP 400），请检查模型与参数配置';
+                }
+                if (status >= 500) {
+                    return `副模型服务端异常（HTTP ${status}），请稍后重试或更换站点`;
+                }
+                return `副模型接口请求失败（HTTP ${status}），请稍后重试`;
+            }
+            if (error?.name === 'TimeoutError') {
+                return '副模型接口响应超时，请稍后重试';
+            }
+            if (error instanceof TypeError || /failed to fetch|networkerror|load failed/i.test(String(error?.message || ''))) {
+                return '无法连接副模型接口，请检查网络或接口地址';
+            }
+            if (error?.isExternalAuxRequestError) {
+                return '副模型接口返回异常响应，请检查站点状态或更换模型后重试';
+            }
+            // 本地生成的配置校验、截断/拒答/语法/张数/锚点/提示词诊断文案直接保留
+            return String(error?.message || '副模型配图失败').slice(0, 160);
+        };
+
+        const diagnoseIndependentImageResponseError = (responseResult, cleanedBody = null) => {
+            const res = (responseResult && typeof responseResult === 'object')
+                ? responseResult
+                : { content: String(responseResult ?? ''), reasoning: '', refusal: '', finishReason: null };
+            const finishReason = String(res.finishReason || '').trim().toLowerCase();
+            const refusal = String(res.refusal || '').trim();
+            const rawContent = String(res.content ?? '');
+            const reasoning = String(res.reasoning || '').trim();
+            const body = cleanedBody !== null
+                ? String(cleanedBody)
+                : parseCot(rawContent).main.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+
+            if (finishReason === 'content_filter' || refusal) {
+                return '副模型拒绝生成该条内容的配图提示词（触发模型自身安全策略）';
+            }
+            if (finishReason === 'length') {
+                return '副模型输出被截断（思考或字数触及上限），请将副模型推理强度调低或调大最大输出 Token';
+            }
+            if (body && !body.includes('[') && !body.includes('{')
+                && /(?:cannot fulfill|unable to generate|i cannot|i'm sorry|can't assist|cannot assist|无法满足|无法生成|违反.*政策|safety)/i.test(body)) {
+                return '副模型拒绝生成该条内容的配图提示词（触发模型自身安全策略）';
+            }
+            if (!rawContent.trim() && reasoning) {
+                return '副模型仅输出了思考过程、未返回正文 JSON，请将副模型推理强度调为关闭或低';
+            }
+            if (!rawContent.trim() && !reasoning) {
+                return '副模型返回空内容，请检查模型状态或更换副模型后重试';
+            }
+            if ((body.startsWith('[') && !body.endsWith(']')) || (body.startsWith('{') && !body.endsWith('}'))) {
+                return '副模型输出疑似被截断（返回 JSON 不完整），请尝试调低推理强度或调大最大输出 Token';
+            }
+            return '文字模型没返回有效的配图 JSON，原回复未修改';
+        };
 
         const normalizeIndependentImage = () => {
             const raw = (settings.independentImage && typeof settings.independentImage === 'object' && !Array.isArray(settings.independentImage))
@@ -2752,11 +2985,13 @@ const app = createApp({
                 key: String(raw.key || '').trim(),
                 model: String(raw.model || '').trim(),
                 count: normalizedCount,
-                instruction: typeof raw.instruction === 'string' ? raw.instruction : ''
+                instruction: typeof raw.instruction === 'string' ? raw.instruction : '',
+                reasoningEffort: normalizeIndependentImageReasoningEffort(raw.reasoningEffort),
+                maxTokens: normalizeIndependentImageMaxTokens(raw.maxTokens)
             };
         };
 
-        const independentImageBase = (rawUrl) => {
+        const independentImageBase = (rawUrl, apiFormat = 'auto') => {
             const trimmed = String(rawUrl || '').trim();
             if (!trimmed) return '';
             let parsed;
@@ -2767,19 +3002,20 @@ const app = createApp({
             }
             if (!['http:', 'https:'].includes(parsed.protocol)) return '';
             if (parsed.username || parsed.password || parsed.search || parsed.hash) return '';
-            let pathname = parsed.pathname.replace(/\/+$/, '');
-            pathname = pathname.replace(/\/(?:chat\/completions|models)$/i, '');
-            if (!/\/v\d+$/i.test(pathname)) pathname = `${pathname}/v1`;
-            return `${parsed.origin}${pathname}`;
+            return normalizeProtocolBaseUrl(trimmed, apiFormat);
         };
 
         const independentImageCredentials = () => {
             const cfg = settings.independentImage || {};
             const pid = String(cfg.providerId || '').trim();
             if (pid === '__main__') {
+                const mainUrl = String(settings.apiUrl || '').trim();
+                const mainFormat = getMainApiFormat();
                 return {
-                    apiUrl: String(settings.apiUrl || '').trim(),
+                    apiUrl: mainUrl,
                     apiKey: String(settings.apiKey || '').trim(),
+                    apiFormat: mainFormat,
+                    protocol: resolveApiProtocol(mainUrl, mainFormat),
                     boundProvider: null,
                     mode: 'main'
                 };
@@ -2790,13 +3026,18 @@ const app = createApp({
                 return {
                     apiUrl: bound ? bound.url : '',
                     apiKey: bound ? bound.key : '',
+                    apiFormat: bound ? bound.apiFormat : 'auto',
+                    protocol: bound ? bound.protocol : 'openai',
                     boundProvider: bound,
                     mode: 'provider'
                 };
             }
+            const manualUrl = String(cfg.url || '').trim();
             return {
-                apiUrl: String(cfg.url || '').trim(),
+                apiUrl: manualUrl,
                 apiKey: String(cfg.key || '').trim(),
+                apiFormat: 'auto',
+                protocol: resolveApiProtocol(manualUrl, 'auto'),
                 boundProvider: null,
                 mode: 'manual'
             };
@@ -2805,8 +3046,8 @@ const app = createApp({
         const independentImageConfigured = () => {
             const cfg = settings.independentImage;
             if (!cfg?.enabled) return false;
-            const { apiUrl, apiKey } = independentImageCredentials();
-            return !!(String(cfg.model || '').trim() && apiKey && independentImageBase(apiUrl));
+            const { apiUrl, apiKey, apiFormat } = independentImageCredentials();
+            return !!(String(cfg.model || '').trim() && apiKey && independentImageBase(apiUrl, apiFormat));
         };
 
         const hasMessageGeneratedImages = (msg) => {
@@ -2829,8 +3070,8 @@ const app = createApp({
                 independentImageModelsAbortController.abort();
                 independentImageModelsAbortController = null;
             }
-            const { apiUrl, apiKey, boundProvider } = independentImageCredentials();
-            const base = independentImageBase(apiUrl);
+            const { apiUrl, apiKey, apiFormat, boundProvider } = independentImageCredentials();
+            const base = independentImageBase(apiUrl, apiFormat);
             if (!base || !apiKey) {
                 availableModels.value = [];
                 if (boundProvider) {
@@ -2852,7 +3093,7 @@ const app = createApp({
             independentImageModelsAbortController = controller;
             const timeoutId = setTimeout(() => controller.abort(), INDEPENDENT_IMAGE_MODELS_TIMEOUT_MS);
             try {
-                const data = await requestJson({ url: `${base}/models`, apiKey, signal: controller.signal });
+                const data = await requestModels({ baseUrl: apiUrl, apiKey, apiFormat, slot: 'aux_image_gen', signal: controller.signal });
                 if (requestSeq !== independentImageModelsSeq) return;
                 availableModels.value = data.data || [];
                 showToast(`成功获取 ${availableModels.value.length} 个模型`, 'success');
@@ -2860,8 +3101,8 @@ const app = createApp({
                 if (requestSeq !== independentImageModelsSeq) return;
                 availableModels.value = [];
                 if (error.name !== 'AbortError') {
-                    console.error('Fetch independent image models failed:', error);
-                    showToast('获取副模型列表失败: ' + error.message, 'error');
+                    console.error('Fetch independent image models failed:', Number.isInteger(error?.status) ? `HTTP ${error.status}` : (error?.name || 'Error'));
+                    showToast('获取副模型列表失败: ' + formatSafeIndependentImageErrorMessage(error), 'error');
                 }
             } finally {
                 clearTimeout(timeoutId);
@@ -3059,7 +3300,13 @@ const app = createApp({
             const anchors = independentImageAnchors(source);
             if (!anchors.length) throw new Error('正文无可配图段落');
             const anchorMap = new Map(anchors.map(a => [a.id, a]));
-            let body = parseCot(String(reply || '')).main.trim();
+            const rawReply = (reply && typeof reply === 'object')
+                ? String(reply.content ?? '')
+                : String(reply ?? '');
+            if (!rawReply.trim()) {
+                throw new Error(diagnoseIndependentImageResponseError(reply, ''));
+            }
+            let body = parseCot(rawReply).main.trim();
             body = body.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
             let parsed;
             try {
@@ -3068,9 +3315,13 @@ const app = createApp({
                 const startArr = body.indexOf('[');
                 const endArr = body.lastIndexOf(']');
                 if (startArr !== -1 && endArr > startArr) {
-                    parsed = JSON.parse(body.slice(startArr, endArr + 1));
+                    try {
+                        parsed = JSON.parse(body.slice(startArr, endArr + 1));
+                    } catch {
+                        throw new Error(diagnoseIndependentImageResponseError(reply, body));
+                    }
                 } else {
-                    throw new Error('副模型返回不是合法 JSON');
+                    throw new Error(diagnoseIndependentImageResponseError(reply, body));
                 }
             }
             const items = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.images) ? parsed.images : null);
@@ -3141,8 +3392,9 @@ const app = createApp({
 
             try {
                 updateImageGenRegexState({ enableRegex: true });
-                const { apiUrl, apiKey, boundProvider } = independentImageCredentials();
-                const base = independentImageBase(apiUrl);
+                const { apiUrl, apiKey, apiFormat = 'auto', protocol = 'openai', boundProvider } = independentImageCredentials();
+                const base = independentImageBase(apiUrl, apiFormat);
+                const effectiveProtocol = protocol === 'gemini' ? 'gemini' : 'openai';
                 const model = String(settings.independentImage.model || '').trim();
                 const count = Math.max(INDEPENDENT_IMAGE_COUNT_MIN, Math.min(INDEPENDENT_IMAGE_COUNT_MAX, Number(settings.independentImage.count) || 2));
                 if (!base || !apiKey || !model) {
@@ -3155,25 +3407,58 @@ const app = createApp({
                 const paragraphListText = anchors.map(a => `[${a.id}]\n${a.text}`).join('\n\n');
                 const userPayload = `请为以下正文严格挑选 ${count} 个画面瞬间，输出恰好 ${count} 条合法 JSON 数组（字段 after 必须取自下方 [Pxx] 编号）：\n\n${paragraphListText}`;
 
+                const effectiveEffort = normalizeIndependentImageReasoningEffort(settings.independentImage.reasoningEffort);
+                const effectiveMaxTokens = normalizeIndependentImageMaxTokens(settings.independentImage.maxTokens);
+                const requestMessages = [
+                    { role: 'system', content: `${systemInstruction}\n\n${referenceData}` },
+                    { role: 'user', content: userPayload }
+                ];
+
                 const requestStartedAt = Date.now();
-                const responseResult = await requestChatCompletion({
-                    url: `${base}/chat/completions`,
+                const baseRequestOptions = {
+                    url: effectiveProtocol === 'gemini' ? base : `${base}/chat/completions`,
+                    baseUrl: apiUrl,
+                    apiFormat,
+                    protocol: effectiveProtocol,
                     apiKey,
                     model,
                     temperature: 0.4,
                     stream: false,
                     signal: controller.signal,
-                    messages: [
-                        { role: 'system', content: `${systemInstruction}\n\n${referenceData}` },
-                        { role: 'user', content: userPayload }
-                    ],
+                    messages: requestMessages,
+                    ...(effectiveEffort ? { reasoningEffort: effectiveEffort } : {}),
+                    ...(effectiveMaxTokens > 0 ? { maxTokens: effectiveMaxTokens } : {}),
                     onUsage: (usage, metrics) => recordApiUsage(usage, {
-                        type: 'aux_image_gen', model, apiUrl: base, apiKey, durationMs: Date.now() - requestStartedAt, ...metrics
+                        type: 'aux_image_gen', model, apiUrl: base, apiFormat, protocol: effectiveProtocol, apiKey, durationMs: Date.now() - requestStartedAt, ...metrics
                     })
-                });
+                };
+
+                const callAuxCompletion = async (reqOpts) => {
+                    try {
+                        return await requestChatCompletion(reqOpts);
+                    } catch (err) {
+                        if (err && typeof err === 'object') err.isExternalAuxRequestError = true;
+                        throw err;
+                    }
+                };
+
+                let responseResult;
+                try {
+                    responseResult = await callAuxCompletion(baseRequestOptions);
+                } catch (firstErr) {
+                    if (taskSeq === independentImageTaskSeq && !controller.signal.aborted
+                        && shouldRetryIndependentImageWithoutReasoning(firstErr, effectiveEffort)) {
+                        console.warn('副模型接口不支持 reasoning_effort，已降级重试一次');
+                        const retryOptions = { ...baseRequestOptions };
+                        delete retryOptions.reasoningEffort;
+                        responseResult = await callAuxCompletion(retryOptions);
+                    } else {
+                        throw firstErr;
+                    }
+                }
                 if (taskSeq !== independentImageTaskSeq || controller.signal.aborted) return false;
 
-                const nextContent = independentImageInsert(workingSource, responseResult.content, count);
+                const nextContent = independentImageInsert(workingSource, responseResult, count);
                 const live = chatHistory.value[index];
                 if (taskSeq !== independentImageTaskSeq || live !== targetMessage || live.content !== originalLiveContent) {
                     return false;
@@ -3185,9 +3470,9 @@ const app = createApp({
                 return true;
             } catch (error) {
                 if (taskSeq !== independentImageTaskSeq || error?.name === 'AbortError') return false;
-                const msg = String(error?.message || '副模型配图失败').slice(0, 160);
+                const msg = formatSafeIndependentImageErrorMessage(error);
                 if (manual) showToast(`副模型配图失败: ${msg}`, 'warning');
-                else console.warn('Auto independent image gen failed:', error);
+                else console.warn('Auto independent image gen failed:', msg);
                 return false;
             } finally {
                 clearTimeout(timeoutId);
@@ -3263,13 +3548,23 @@ const app = createApp({
             }
         });
 
-        // Debounce function
+        // Debounce function (with cancel support for synchronous backup flushes)
         const debounce = (fn, delay) => {
-            let timeoutId;
-            return (...args) => {
+            let timeoutId = null;
+            const wrapped = (...args) => {
                 clearTimeout(timeoutId);
-                timeoutId = setTimeout(() => fn(...args), delay);
+                timeoutId = setTimeout(() => {
+                    timeoutId = null;
+                    fn(...args);
+                }, delay);
             };
+            wrapped.cancel = () => {
+                if (timeoutId !== null) {
+                    clearTimeout(timeoutId);
+                    timeoutId = null;
+                }
+            };
+            return wrapped;
         };
 
         // Debounced Save
@@ -3280,6 +3575,7 @@ const app = createApp({
             saveCharactersNow().catch(error => console.error('Save characters failed:', error));
         }, 1000);
         let suspendCharacterAutoSave = false;
+        let suspendGlobalAutoSave = false;
 
         // Watch for changes to auto-save
         watch(() => characters.value.map(char => [
@@ -3294,9 +3590,163 @@ const app = createApp({
             if (_initComplete && !suspendCharacterAutoSave) debouncedCharacterSave();
         });
         watch([settings, presets, regexScripts, globalRegexScripts, worldInfo, globalWorldInfo, globalUiTemplates, activeTools, user, recentGenerationTimes], () => {
-            if (!_initComplete) return;
+            if (!_initComplete || suspendGlobalAutoSave) return;
             debouncedSave();
         }, { deep: true });
+
+        // [M4] 同步等待补 UUID 迁移落盘 + 排空全部待写保存（任何异常向上抛出，不静默吞错）
+        const ensureCharacterUuidMigrationsDone = async () => {
+            if (pendingCharacterUuidMigrations.length > 0) {
+                const tasks = pendingCharacterUuidMigrations.splice(0);
+                await Promise.all(tasks);
+            }
+            let newlyMigrated = false;
+            for (let i = 0; i < characters.value.length; i++) {
+                const char = characters.value[i];
+                if (char && !char.uuid) {
+                    char.uuid = generateUUID();
+                    newlyMigrated = true;
+                    const oldChat = await getScopedStoredValue('chat', i);
+                    if (oldChat) {
+                        await setScopedStoredValue('chat', char.uuid, oldChat);
+                        await deleteScopedStoredValue('chat', i);
+                    }
+                    const oldMem = await getScopedStoredValue('classic_memories', i);
+                    if (oldMem) {
+                        await setScopedStoredValue('classic_memories', char.uuid, oldMem);
+                        await deleteScopedStoredValue('classic_memories', i);
+                    }
+                }
+            }
+            if (newlyMigrated) {
+                await saveCharactersNow();
+            }
+        };
+
+        const flushPendingSaveDataOrThrow = async () => {
+            debouncedSave.cancel();
+            debouncedCharacterSave.cancel();
+            if (_memorySettingsSaveTimer) {
+                clearTimeout(_memorySettingsSaveTimer);
+                _memorySettingsSaveTimer = null;
+            }
+            await ensureCharacterUuidMigrationsDone();
+            if (currentCharacter.value) {
+                saveGlobalUiTemplateRuntimeForCharacter(currentCharacter.value, activeStoryBranchId.value);
+            }
+            const chatOk = await flushPendingChatHistorySave();
+            if (chatOk === false && getCurrentStoryBranchScopeId()) {
+                throw new Error('聊天记录保存失败，请检查存储空间后重试');
+            }
+            await saveDataOrThrow({ saveMemories: true, saveCharacters: true });
+        };
+
+        const reloadAfterAtomicCommit = async ({ preferredLastActiveIdx = -1 } = {}) => {
+            isSwitchingApiProvider = true;
+            suspendGlobalAutoSave = true;
+            suspendCharacterAutoSave = true;
+            _isApplyingCharacterScopedData = true;
+            try {
+                await loadData();
+                const nextIdx = (Number.isInteger(preferredLastActiveIdx) && preferredLastActiveIdx >= 0 && characters.value[preferredLastActiveIdx])
+                    ? preferredLastActiveIdx
+                    : (characters.value.length > 0 ? 0 : -1);
+                lastActiveCharacterId.value = nextIdx >= 0 ? nextIdx : null;
+                if (nextIdx >= 0) {
+                    currentCharacterIndex.value = nextIdx;
+                    resetChatRenderWindow();
+                    const char = characters.value[nextIdx];
+                    await loadStoryBranchesForCharacter(char);
+                    chatHistory.value = await loadStoredChatHistory(
+                        char,
+                        nextIdx,
+                        getStoryBranchScopeId(char.uuid)
+                    );
+                    loadGlobalUiTemplateRuntimeForCharacter(char);
+                    applyCharacterScopedResources(char);
+                    recentGenerationTimes.value = Array.isArray(char.recentGenerationTimes)
+                        ? JSON.parse(JSON.stringify(char.recentGenerationTimes))
+                        : [];
+                    await loadCharacterMemories(getStoryBranchScopeId(char.uuid), ' after backup restore');
+                    await scrollChatToBottom();
+                } else {
+                    clearCurrentCharacterData();
+                }
+                await nextTick();
+            } finally {
+                isSwitchingApiProvider = false;
+                suspendGlobalAutoSave = false;
+                suspendCharacterAutoSave = false;
+                finishApplyingCharacterScopedData();
+            }
+        };
+
+        const {
+            backupSyncState,
+            exportLocalBackup,
+            openLocalImportFile,
+            testGithubConnection,
+            previewGithubUpload,
+            previewGithubPull,
+            confirmBackupSyncModal,
+            closeBackupSyncModal
+        } = window.RPHubLocalGithubBackup.useLocalGithubBackup({
+            storage: window.RPHubStorage,
+            builtInProviders: apiProviderOptions,
+            normalizeStoryBranches,
+            stopCurrentCharacterWork: () => stopCurrentCharacterWork(),
+            flushPendingSavesOrThrow: () => flushPendingSaveDataOrThrow(),
+            getGithubConfig: () => ({
+                owner: settings.githubSync?.owner || '',
+                repo: settings.githubSync?.repo || '',
+                branch: settings.githubSync?.branch || 'main',
+                token: settings.githubSync?.token || ''
+            }),
+            readCurrentRawState: async () => {
+                if (currentCharacter.value) {
+                    saveGlobalUiTemplateRuntimeForCharacter(currentCharacter.value, activeStoryBranchId.value);
+                }
+                return {
+                    settings: cloneForStorage(settings),
+                    memorySettings: cloneForStorage(memorySettings),
+                    activeTools: cloneForStorage(activeTools.value),
+                    presets: cloneForStorage(presets.value),
+                    globalRegexScripts: cloneForStorage(globalRegexScripts.value),
+                    regexScripts: cloneForStorage(regexScripts.value),
+                    globalWorldInfo: cloneForStorage(globalWorldInfo.value),
+                    worldInfo: cloneForStorage(worldInfo.value),
+                    worldInfoSettings: cloneForStorage(worldInfoSettings),
+                    globalUiTemplates: cloneForStorage(globalUiTemplates.value),
+                    user: cloneForStorage(user),
+                    userProfiles: cloneForStorage(userProfiles.value),
+                    activeProfileId: activeProfileId.value,
+                    lastActiveCharIndex: currentCharacterIndex.value,
+                    lastActiveCharUuid: currentCharacter.value?.uuid || '',
+                    characters: cloneForStorage(characters.value)
+                };
+            },
+            syncGithubBaselinesToMemory: async (nextBaselines) => {
+                suspendGlobalAutoSave = true;
+                try {
+                    if (!settings.githubSync || typeof settings.githubSync !== 'object') {
+                        normalizeGithubSyncSettings();
+                    }
+                    settings.githubSync.baselines = JSON.parse(JSON.stringify(nextBaselines || {}));
+                    await nextTick();
+                } finally {
+                    suspendGlobalAutoSave = false;
+                }
+            },
+            reloadAfterAtomicCommit,
+            toast: (...args) => showToast(...args)
+        });
+
+        const handleLocalBackupFileSelected = async (event) => {
+            const file = event?.target?.files?.[0];
+            if (event?.target) event.target.value = '';
+            if (!file) return;
+            await openLocalImportFile(file);
+        };
 
         // Watch chat history length only so large histories do not get traversed on load.
         // Message edits and generation completion still call saveData/saveChatHistoryNow directly.
@@ -4391,17 +4841,18 @@ const app = createApp({
         const fetchModels = async (isManual = false, target = 'chat') => {
             // 模型列表按所选槽位的站点/Key 拉取；后台槽位留空时会自动跟随主站。
             const requestSeq = ++fetchModelsRequestSeq;
-            let apiUrl, apiKey, boundProvider = null;
-            if (target === 'memoryEmbeddingModel') ({ apiUrl, apiKey, boundProvider } = getMemoryEmbeddingApi());
-            else if (target === 'memoryClassicModel') ({ apiUrl, apiKey, boundProvider } = getSlotApi('summary'));
-            else if (target === 'uiTemplateModel') ({ apiUrl, apiKey, boundProvider } = getSlotApi('ui_template'));
+            let apiUrl, apiKey, apiFormat = 'auto', boundProvider = null;
+            if (target === 'memoryEmbeddingModel') ({ apiUrl, apiKey, apiFormat, boundProvider } = getMemoryEmbeddingApi());
+            else if (target === 'memoryClassicModel') ({ apiUrl, apiKey, apiFormat, boundProvider } = getSlotApi('summary'));
+            else if (target === 'uiTemplateModel') ({ apiUrl, apiKey, apiFormat, boundProvider } = getSlotApi('ui_template'));
             else if (target === 'independentImageModel') {
                 const creds = independentImageCredentials();
                 apiUrl = creds.apiUrl;
                 apiKey = creds.apiKey;
+                apiFormat = creds.apiFormat;
                 boundProvider = creds.boundProvider;
             }
-            else ({ apiUrl, apiKey, boundProvider } = getSlotApi('chat'));
+            else ({ apiUrl, apiKey, apiFormat, boundProvider } = getSlotApi('chat'));
             apiUrl = String(apiUrl || '').trim();
             apiKey = String(apiKey || '').trim();
             if (!apiUrl || !apiKey) {
@@ -4424,16 +4875,15 @@ const app = createApp({
             availableModels.value = [];
             try {
                 if (isManual) showToast('正在获取模型列表...', 'info');
-                const url = buildApiEndpoint(apiUrl, 'models');
-                const data = await requestJson({ url, apiKey });
+                const data = await requestModels({ baseUrl: apiUrl, apiKey, apiFormat, slot: target });
                 if (requestSeq !== fetchModelsRequestSeq) return;
                 availableModels.value = data.data || [];
                 if (isManual) showToast(`成功获取 ${availableModels.value.length} 个模型`, 'success');
             } catch (error) {
                 if (requestSeq !== fetchModelsRequestSeq) return;
                 availableModels.value = [];
-                console.error(error);
-                showToast('获取模型失败: ' + error.message, 'error');
+                console.error('Fetch models failed:', Number.isInteger(error?.status) ? `HTTP ${error.status}` : (error?.name || 'Error'));
+                showToast('获取模型失败: ' + (Number.isInteger(error?.status) ? `HTTP ${error.status} 请求失败` : '请检查接口地址与密钥'), 'error');
             }
         };
 
@@ -4503,7 +4953,7 @@ const app = createApp({
                 status.value = 'connected';
                 latency.value = Math.round(performance.now() - startTime);
             } catch (error) {
-                console.warn(`${label} Status Check Failed:`, error);
+                console.warn(`${label} Status Check Failed:`, Number.isInteger(error?.status) ? `HTTP ${error.status}` : (error?.name || 'Error'));
                 status.value = 'error';
             } finally {
                 clearTimeout(timeoutId);
@@ -4515,8 +4965,9 @@ const app = createApp({
                 apiStatus.value = 'error';
                 return;
             }
+            const mainSlot = getSlotApi('chat');
             await checkConnectionStatus(apiStatus, apiLatency, 'API', signal => (
-                requestJson({ url: buildApiEndpoint(settings.apiUrl, 'models'), apiKey: settings.apiKey, signal })
+                requestModels({ baseUrl: mainSlot.apiUrl, apiKey: mainSlot.apiKey, apiFormat: mainSlot.apiFormat, slot: 'chat', signal })
             ));
         };
 
@@ -4660,6 +5111,7 @@ const app = createApp({
         };
 
         const sendMessage = async () => {
+            if (backupSyncState.busy) return;
             if ((!userInput.value.trim() && pendingChatImages.value.length === 0 && !pendingCardInteraction.value) || isConversationBusy.value || pendingChatImageReadCount.value > 0) return;
 
             const content = userInput.value.trim();
@@ -6424,16 +6876,19 @@ const app = createApp({
 
         const getMemoryEmbeddingApi = () => {
             const bound = resolveChannelApi(memorySettings.embeddingProviderId);
-            if (bound) return { apiUrl: bound.url, apiKey: bound.key, boundProvider: bound };
-            return {
-                apiUrl: String(memorySettings.embeddingApiUrl || '').trim() || String(settings.apiUrl || '').trim(),
-                apiKey: String(memorySettings.embeddingApiKey || '').trim() || String(settings.apiKey || '').trim(),
+            if (bound) return resolveApiChannelConfig({ rawUrl: bound.url, apiKey: bound.key, apiFormat: bound.apiFormat, boundProvider: bound });
+            const manualUrl = String(memorySettings.embeddingApiUrl || '').trim();
+            const manualKey = String(memorySettings.embeddingApiKey || '').trim();
+            return resolveApiChannelConfig({
+                rawUrl: manualUrl || String(settings.apiUrl || '').trim(),
+                apiKey: manualKey || String(settings.apiKey || '').trim(),
+                apiFormat: manualUrl ? 'auto' : getMainApiFormat(),
                 boundProvider: null
-            };
+            });
         };
 
         const requestMemoryEmbeddings = async (inputs, signal, model = getMemoryEmbeddingModel()) => {
-            const { apiUrl, apiKey, boundProvider } = getMemoryEmbeddingApi();
+            const { apiUrl, apiKey, apiFormat, protocol, boundProvider } = getMemoryEmbeddingApi();
             if (!apiUrl || !apiKey) {
                 throw new Error(boundProvider
                     ? `所选向量站点「${boundProvider.name}」未配置地址或 Key，请先在 API 提供商中补全`
@@ -6445,12 +6900,16 @@ const app = createApp({
             if (normalizedInputs.some(input => !input)) throw new Error('嵌入内容不能为空');
 
             const requestStartedAt = Date.now();
-            const data = await requestJson({
-                url: buildApiEndpoint(apiUrl, 'embeddings'), apiKey, signal,
-                body: { model, input: normalizedInputs.length === 1 ? normalizedInputs[0] : normalizedInputs }
+            const data = await requestEmbeddings({
+                baseUrl: apiUrl,
+                apiKey,
+                apiFormat,
+                model,
+                inputs: normalizedInputs,
+                signal
             });
             recordApiUsage(getApiUsagePayload(data), {
-                type: 'embedding', model, apiUrl, apiKey, isStream: false,
+                type: 'embedding', model, apiUrl, apiFormat, protocol, apiKey, isStream: false,
                 durationMs: Date.now() - requestStartedAt, outputCharacters: 0
             });
             const rows = Array.isArray(data.data) ? [...data.data] : [];
@@ -6469,14 +6928,25 @@ const app = createApp({
             return vectors;
         };
 
-        const hasCurrentSummaryEmbedding = (memory, model = getMemoryEmbeddingModel(), apiUrl = getMemoryEmbeddingApi().apiUrl) =>
-            memory.embeddingModel === model
-            && normalizeApiBaseUrl(memory.embeddingApiUrl) === normalizeApiBaseUrl(apiUrl)
-            && getSummaryEmbedding(memory).length > 0;
+        const hasCurrentSummaryEmbedding = (
+            memory,
+            model = getMemoryEmbeddingModel(),
+            apiUrl = getMemoryEmbeddingApi().apiUrl,
+            protocol = getMemoryEmbeddingApi().protocol
+        ) => {
+            const memProto = memory.embeddingProtocol || resolveApiProtocol(memory.embeddingApiUrl, 'auto');
+            if (memProto !== protocol) return false;
+            const normMem = memProto === 'gemini' ? buildGeminiApiRoot(memory.embeddingApiUrl) : normalizeApiBaseUrl(memory.embeddingApiUrl);
+            const normCur = protocol === 'gemini' ? buildGeminiApiRoot(apiUrl) : normalizeApiBaseUrl(apiUrl);
+            return memory.embeddingModel === model
+                && normMem === normCur
+                && (memProto === 'gemini' || normalizeApiBaseUrl(memory.embeddingApiUrl) === normalizeApiBaseUrl(apiUrl))
+                && getSummaryEmbedding(memory).length > 0;
+        };
 
         const getSummaryEmbeddingJobs = (snapshot, sources = getSummarySources(classicMemories.value)) => {
             const model = getMemoryEmbeddingModel();
-            const apiUrl = getMemoryEmbeddingApi().apiUrl;
+            const { apiUrl, protocol } = getMemoryEmbeddingApi();
             const messagesById = new Map(chatHistory.value.filter(message => message.id).map(message => [message.id, message]));
             const turnsByNumber = new Map(snapshot.turns.map(turn => [turn.turn, turn]));
             return sources.map(memory => {
@@ -6487,13 +6957,14 @@ const app = createApp({
                     : memory.sourceUserText || String(turn?.user?.content || '');
                 return { memory, sourceUserText };
             }).filter(({ memory, sourceUserText }) =>
-                !hasCurrentSummaryEmbedding(memory, model, apiUrl) || sourceUserText !== memory.sourceUserText
+                !hasCurrentSummaryEmbedding(memory, model, apiUrl, protocol) || sourceUserText !== memory.sourceUserText
             );
         };
 
         const indexSummaryMemories = async (snapshot, signal, sources, onProgress) => {
             const model = getMemoryEmbeddingModel();
-            const apiUrl = getMemoryEmbeddingApi().apiUrl;
+            const { apiUrl, protocol } = getMemoryEmbeddingApi();
+            const normalizedEmbeddingUrl = protocol === 'gemini' ? buildGeminiApiRoot(apiUrl) : normalizeApiBaseUrl(apiUrl);
             const epoch = _classicExtractionEpoch;
             const scopeId = getCurrentStoryBranchScopeId();
             const isCurrent = () => !signal?.aborted && epoch === _classicExtractionEpoch
@@ -6521,7 +6992,8 @@ const app = createApp({
                     if (!currentSources.has(job.memory)) return;
                     Object.assign(job.memory, packed[index], {
                         embeddingModel: model,
-                        embeddingApiUrl: normalizeApiBaseUrl(apiUrl),
+                        embeddingApiUrl: normalizedEmbeddingUrl,
+                        embeddingProtocol: protocol,
                         sourceUserText: job.sourceUserText
                     });
                     completed++;
@@ -8466,7 +8938,326 @@ const app = createApp({
 
         const syncWorldInfoToCurrentCharacter = () => {
             const char = characters.value[currentCharacterIndex.value];
-            if (char) char.worldInfo = JSON.parse(JSON.stringify(worldInfo.value));
+            if (!char) return;
+            char.worldInfo = JSON.parse(JSON.stringify(worldInfo.value))
+                .map(normalizeWorldInfoEntry)
+                .filter(entry => entry.scope !== 'global');
+        };
+
+        // [M6 模块 A] 世界书智能导入纯函数与严格范围隔离状态
+        const isSameWorldInfoCore = (a, b) => {
+            if (!a || !b) return false;
+            const keysA = Array.isArray(a.keys) ? a.keys : [];
+            const keysB = Array.isArray(b.keys) ? b.keys : [];
+            if (keysA.length !== keysB.length || keysA.some((k, i) => String(k) !== String(keysB[i]))) return false;
+            return String(a.content || '') === String(b.content || '')
+                && Boolean(a.enabled) === Boolean(b.enabled)
+                && Boolean(a.useRegex) === Boolean(b.useRegex)
+                && Boolean(a.constant) === Boolean(b.constant)
+                && String(a.position || 'at_depth') === String(b.position || 'at_depth')
+                && Number(a.order ?? 0) === Number(b.order ?? 0)
+                && Number(a.depth ?? 4) === Number(b.depth ?? 4)
+                && (a.scanDepth ?? null) === (b.scanDepth ?? null)
+                && Number(a.probability ?? 100) === Number(b.probability ?? 100)
+                && Boolean(a.useProbability !== false) === Boolean(b.useProbability !== false);
+        };
+
+        const parseWorldInfoImportPayload = (rawData, { targetScope = 'character', systemNames = systemWorldInfoNames } = {}) => {
+            let rawEntries = null;
+            if (Array.isArray(rawData)) {
+                rawEntries = rawData;
+            } else if (Array.isArray(rawData?.entries)) {
+                rawEntries = rawData.entries;
+            } else if (rawData?.entries && typeof rawData.entries === 'object' && !Array.isArray(rawData.entries)) {
+                rawEntries = Object.values(rawData.entries);
+            }
+            if (!Array.isArray(rawEntries)) {
+                throw new Error('文件格式不支持（需要 JSON 数组或包含 entries 的对象）');
+            }
+            const writableEntries = [];
+            let invalidCount = 0;
+            let systemSkippedCount = 0;
+            const systemSkippedTitles = [];
+
+            for (const item of rawEntries) {
+                if (!item || typeof item !== 'object' || Array.isArray(item)) {
+                    invalidCount++;
+                    continue;
+                }
+                // 先执行标准化（含展开 extensions），再核对实际正文与系统标题，最后强制限定 scope = targetScope
+                const normalized = normalizeWorldInfoEntry(item);
+                if (String(normalized.content || '').trim().length === 0) {
+                    invalidCount++;
+                    continue;
+                }
+                const title = String(normalized.comment || '').trim();
+                if (targetScope === 'character' && Array.isArray(systemNames) && systemNames.includes(title)) {
+                    systemSkippedCount++;
+                    if (!systemSkippedTitles.includes(title)) systemSkippedTitles.push(title);
+                    continue;
+                }
+                writableEntries.push({ ...normalized, scope: targetScope });
+            }
+
+            if (writableEntries.length === 0) {
+                if (systemSkippedCount > 0) {
+                    throw new Error(`文件中仅包含系统保留条目（${systemSkippedTitles.join('、')}），请切换到全局世界书管理，未作任何改动`);
+                }
+                throw new Error('文件中没有有效的世界书条目（需要非空正文），未作任何改动');
+            }
+            return {
+                writableEntries,
+                rawTotal: rawEntries.length,
+                invalidCount,
+                systemSkippedCount,
+                systemSkippedTitles
+            };
+        };
+
+        const planWorldInfoImport = (existingTargetList = [], writableEntries = [], mode = 'merge') => {
+            const baseList = Array.isArray(existingTargetList) ? JSON.parse(JSON.stringify(existingTargetList)) : [];
+            const incoming = Array.isArray(writableEntries) ? JSON.parse(JSON.stringify(writableEntries)) : [];
+            const existingTitleCount = new Map();
+            const existingSingleIdx = new Map();
+            baseList.forEach((entry, idx) => {
+                const title = String(entry?.comment || '').trim();
+                if (!title) return;
+                const nextCount = (existingTitleCount.get(title) || 0) + 1;
+                existingTitleCount.set(title, nextCount);
+                if (nextCount === 1) existingSingleIdx.set(title, idx);
+                else existingSingleIdx.delete(title);
+            });
+            const incomingTitleCount = new Map();
+            incoming.forEach(entry => {
+                const title = String(entry?.comment || '').trim();
+                if (!title) return;
+                incomingTitleCount.set(title, (incomingTitleCount.get(title) || 0) + 1);
+            });
+
+            if (mode === 'append') {
+                let duplicateTitleCount = 0;
+                incoming.forEach(entry => {
+                    const title = String(entry?.comment || '').trim();
+                    if (title && existingTitleCount.has(title)) duplicateTitleCount++;
+                });
+                return {
+                    mode: 'append',
+                    nextList: [...baseList, ...incoming],
+                    stats: { appendCount: incoming.length, duplicateTitleCount }
+                };
+            }
+
+            if (mode === 'replace') {
+                if (incoming.length === 0) {
+                    throw new Error('没有可写入的有效条目，禁止替换当前范围');
+                }
+                return {
+                    mode: 'replace',
+                    nextList: incoming,
+                    stats: { removedCount: baseList.length, writeCount: incoming.length }
+                };
+            }
+
+            // Default: 'merge'
+            const nextList = [...baseList];
+            let added = 0;
+            let updated = 0;
+            let skipped = 0;
+            let conflicts = 0;
+            const conflictTitles = [];
+            for (const entry of incoming) {
+                const title = String(entry?.comment || '').trim();
+                const isConflict = !title
+                    || (existingTitleCount.get(title) || 0) >= 2
+                    || (incomingTitleCount.get(title) || 0) >= 2;
+                if (isConflict) {
+                    conflicts++;
+                    const label = title || '(无标题)';
+                    if (!conflictTitles.includes(label)) conflictTitles.push(label);
+                    nextList.push(entry);
+                } else if (existingSingleIdx.has(title)) {
+                    const idx = existingSingleIdx.get(title);
+                    if (isSameWorldInfoCore(nextList[idx], entry)) {
+                        skipped++;
+                    } else {
+                        nextList[idx] = entry;
+                        updated++;
+                    }
+                } else {
+                    nextList.push(entry);
+                    added++;
+                }
+            }
+            return {
+                mode: 'merge',
+                nextList,
+                stats: { added, updated, skipped, conflicts, conflictTitles }
+            };
+        };
+
+        const getIsolatedWorldInfoTargetList = (targetScope, char) => {
+            if (targetScope === 'character') {
+                if (!char) return null;
+                return Array.isArray(char.worldInfo)
+                    ? JSON.parse(JSON.stringify(char.worldInfo))
+                        .map(entry => normalizeWorldInfoEntry({ ...entry, scope: 'character' }))
+                        .filter(entry => entry.scope !== 'global')
+                    : [];
+            }
+            return JSON.parse(JSON.stringify(globalWorldInfo.value))
+                .map(entry => normalizeWorldInfoEntry({ ...entry, scope: 'global' }));
+        };
+
+        const worldInfoImportModal = reactive({
+            show: false,
+            fileName: '',
+            targetScope: 'character',
+            targetLabel: '',
+            targetCharacterUuid: '',
+            baseSnapshotSignature: '',
+            existingCount: 0,
+            invalidCount: 0,
+            systemSkippedCount: 0,
+            systemSkippedTitles: [],
+            writableEntries: [],
+            mode: 'merge',
+            replaceConfirmed: false,
+            busy: false
+        });
+
+        const worldInfoImportPreviewPlan = computed(() => {
+            if (!worldInfoImportModal.show || !worldInfoImportModal.writableEntries.length) return null;
+            const char = worldInfoImportModal.targetScope === 'character'
+                ? characters.value.find(c => c && c.uuid === worldInfoImportModal.targetCharacterUuid)
+                : null;
+            const targetList = getIsolatedWorldInfoTargetList(worldInfoImportModal.targetScope, char) || [];
+            return {
+                merge: planWorldInfoImport(targetList, worldInfoImportModal.writableEntries, 'merge').stats,
+                append: planWorldInfoImport(targetList, worldInfoImportModal.writableEntries, 'append').stats,
+                replace: planWorldInfoImport(targetList, worldInfoImportModal.writableEntries, 'replace').stats
+            };
+        });
+
+        const closeWorldInfoImportModal = () => {
+            if (worldInfoImportModal.busy) return;
+            worldInfoImportModal.show = false;
+            worldInfoImportModal.writableEntries = [];
+            worldInfoImportModal.baseSnapshotSignature = '';
+            worldInfoImportModal.replaceConfirmed = false;
+        };
+
+        const captureWorldInfoTargetSnapshot = () => {
+            const char = currentCharacter.value;
+            const targetScope = char ? 'character' : 'global';
+            const targetCharacterUuid = char ? String(char.uuid || '') : '';
+            const targetList = getIsolatedWorldInfoTargetList(targetScope, char);
+            if (!Array.isArray(targetList)) return null;
+            return {
+                targetScope,
+                targetCharacterUuid,
+                targetLabel: targetScope === 'character'
+                    ? `角色「${char.name || '未命名角色'}」专属世界书`
+                    : '全局世界书',
+                existingCount: targetList.length,
+                baseSnapshotSignature: JSON.stringify(targetList)
+            };
+        };
+
+        const openWorldInfoImportPreview = (data, fileName = '', lockedSnapshot = null) => {
+            const snapshot = lockedSnapshot || captureWorldInfoTargetSnapshot();
+            if (!snapshot) {
+                showToast('无法确定导入目标世界书范围', 'error');
+                return;
+            }
+            // [P1-1] 若在异步读取文件期间切换了角色/切到全局/修改了当前世界书，立即中止，不打开错误目标预览
+            if (lockedSnapshot) {
+                const liveSnapshot = captureWorldInfoTargetSnapshot();
+                if (!liveSnapshot
+                    || liveSnapshot.targetScope !== lockedSnapshot.targetScope
+                    || liveSnapshot.targetCharacterUuid !== lockedSnapshot.targetCharacterUuid
+                    || liveSnapshot.baseSnapshotSignature !== lockedSnapshot.baseSnapshotSignature) {
+                    showToast('读取文件期间当前角色或世界书已变更，请重新选择文件导入', 'warning', 5000);
+                    return;
+                }
+            }
+            const parsed = parseWorldInfoImportPayload(data, { targetScope: snapshot.targetScope, systemNames: systemWorldInfoNames });
+            worldInfoImportModal.fileName = String(fileName || 'worldinfo.json');
+            worldInfoImportModal.targetScope = snapshot.targetScope;
+            worldInfoImportModal.targetLabel = snapshot.targetLabel;
+            worldInfoImportModal.targetCharacterUuid = snapshot.targetCharacterUuid;
+            worldInfoImportModal.baseSnapshotSignature = snapshot.baseSnapshotSignature;
+            worldInfoImportModal.existingCount = snapshot.existingCount;
+            worldInfoImportModal.invalidCount = parsed.invalidCount;
+            worldInfoImportModal.systemSkippedCount = parsed.systemSkippedCount;
+            worldInfoImportModal.systemSkippedTitles = parsed.systemSkippedTitles;
+            worldInfoImportModal.writableEntries = parsed.writableEntries;
+            worldInfoImportModal.mode = 'merge';
+            worldInfoImportModal.replaceConfirmed = false;
+            worldInfoImportModal.busy = false;
+            worldInfoImportModal.show = true;
+        };
+
+        const confirmWorldInfoImport = async () => {
+            if (!worldInfoImportModal.show || worldInfoImportModal.busy) return;
+            if (worldInfoImportModal.mode === 'replace' && !worldInfoImportModal.replaceConfirmed) {
+                showToast('请先勾选确认清空当前范围旧条目', 'warning');
+                return;
+            }
+            // 防竞态校验：确认瞬间核对角色身份与目标列表快照均未变化
+            const activeChar = currentCharacter.value;
+            const currentScope = activeChar ? 'character' : 'global';
+            const currentUuid = activeChar ? String(activeChar.uuid || '') : '';
+            if (currentScope !== worldInfoImportModal.targetScope
+                || (worldInfoImportModal.targetScope === 'character' && currentUuid !== worldInfoImportModal.targetCharacterUuid)) {
+                closeWorldInfoImportModal();
+                showToast('当前角色或世界书已变更，请重新导入预览', 'warning', 5000);
+                return;
+            }
+            const currentTargetList = getIsolatedWorldInfoTargetList(worldInfoImportModal.targetScope, activeChar);
+            if (!Array.isArray(currentTargetList) || JSON.stringify(currentTargetList) !== worldInfoImportModal.baseSnapshotSignature) {
+                closeWorldInfoImportModal();
+                showToast('当前角色或世界书已变更，请重新导入预览', 'warning', 5000);
+                return;
+            }
+
+            worldInfoImportModal.busy = true;
+            try {
+                const plan = planWorldInfoImport(currentTargetList, worldInfoImportModal.writableEntries, worldInfoImportModal.mode);
+                _isApplyingCharacterScopedData = true;
+                try {
+                    if (worldInfoImportModal.targetScope === 'character') {
+                        activeChar.worldInfo = plan.nextList;
+                        worldInfo.value = getCombinedWorldInfo(activeChar);
+                        await saveCharactersNow();
+                        await setStoredValue('worldinfo', worldInfo.value);
+                    } else {
+                        globalWorldInfo.value = plan.nextList;
+                        worldInfo.value = JSON.parse(JSON.stringify(globalWorldInfo.value))
+                            .map(entry => normalizeWorldInfoEntry({ ...entry, scope: 'global' }));
+                        await setStoredValue('global_worldinfo', globalWorldInfo.value);
+                        await setStoredValue('worldinfo', worldInfo.value);
+                    }
+                } finally {
+                    finishApplyingCharacterScopedData();
+                }
+
+                const mode = worldInfoImportModal.mode;
+                const s = plan.stats;
+                worldInfoImportModal.busy = false;
+                closeWorldInfoImportModal();
+                if (mode === 'merge') {
+                    showToast(`世界书合并完成：新增 ${s.added} · 更新 ${s.updated} · 跳过 ${s.skipped}${s.conflicts ? ` · 冲突追加 ${s.conflicts}` : ''}`, 'success', 5000);
+                } else if (mode === 'append') {
+                    showToast(`世界书追加完成：共追加 ${s.appendCount} 条`, 'success');
+                } else {
+                    showToast(`当前范围世界书已替换：移除 ${s.removedCount} 条，写入 ${s.writeCount} 条`, 'success', 5000);
+                }
+            } catch (error) {
+                console.error('WorldInfo import commit failed:', error);
+                showToast(error?.message || '世界书导入失败', 'error', 5000);
+            } finally {
+                worldInfoImportModal.busy = false;
+            }
         };
 
         const parseWorldInfoKeysText = cardUtils.parseWorldInfoKeysText;
@@ -8536,7 +9327,7 @@ const app = createApp({
         const EMBEDDING_META_FIELDS = ['embeddingQ', 'embeddingScale', 'embeddingDims', 'embeddingEncoding', 'embeddingModel', 'embeddingApiUrl'];
         const EXPORTABLE_MEMORY_FIELDS = new Set([
             'id', 'no', 'timestamp', 'turn', 'turnStart', 'turnEnd', 'summary', 'enabled',
-            'classicMemory', 'secondaryCompressed', 'summaryModel',
+            'classicMemory', 'secondaryCompressed', 'summaryModel', 'embeddingProtocol',
             'sourceUserIds', 'sourceAssistantIds', 'sourceUserText', 'sourceAssistantText',
             ...EMBEDDING_META_FIELDS
         ]);
@@ -9954,11 +10745,13 @@ const app = createApp({
             latestMainTokenUsage, formatLatestTokenCount,
             getUncachedInputTokens, formatTokenCount, formatTokenAggregate, formatTokenUsageTime, getTokenUsageCategory, clearTokenUsageHistory,
             cloudBackup, openCloudBackup, closeCloudBackup, startCloudBackup, startCloudRestore, copyCloudBackupKey, formatCloudBackupTime,
+            backupSyncState, exportLocalBackup, handleLocalBackupFileSelected, testGithubConnection, previewGithubUpload, previewGithubPull, confirmBackupSyncModal, closeBackupSyncModal,
             showCharacterExportModal, openCharacterExportModal, confirmCharacterExport, // Character Export Modal
             updateModalRef, latestUpdateConfig,
             showConfirmModal, confirmMessage, modelMode, isGeminiModel, isTruncationEnabled, isPresetEnabled, chatModelSlots, selectChatModelSlot, reasoningEffortSlider, reasoningEffortLabel, // Export for template
             isGenerating, isReceiving, isThinking, hasActiveToolInlineWork, isConversationBusy, activeToolContinuationMessageId, activeToolContinuationHasResponse, userInput, pendingCardInteraction, clearPendingCardInteraction, pendingChatImages, pendingChatImageReadCount, requestChatImageSelection, handleChatImageSelection, removePendingChatImage, modelSearchQuery, activeModelTag, modelTags, characterSearchQuery, filteredModels, filteredCharacters,
-            user, settings, apiProviderOptions, selectedApiProvider, isCustomApiProvider, customApiProviderOptions, showApiProviderSelector, selectApiProvider, characters, currentCharacter, currentCharacterAvatar, currentCharacterIndex, switchingCharacterIndex, chatHistory, displayedChatMessages, handleChatScroll, presets, presetRoleOptions, fontSizeOptions, availableImageStyleOptions, imageModelOptions, imageSizeOptions, imageGenCountOptions, scopeOptions, uiTemplatePlacementOptions, worldInfoPositionOptions, getPresetRoleLabel, getPresetRoleDisplayLabel, getPresetRoleBadgeClass, getSortableItemKey, regexScripts, worldInfo,
+            user, settings, apiProviderOptions, apiFormatOptions, selectedApiProvider, isCustomApiProvider, customApiProviderOptions, showApiProviderSelector, selectApiProvider, characters, currentCharacter, currentCharacterAvatar, currentCharacterIndex, switchingCharacterIndex, chatHistory, displayedChatMessages, handleChatScroll, presets, presetRoleOptions, fontSizeOptions, availableImageStyleOptions, imageModelOptions, imageSizeOptions, imageGenCountOptions, scopeOptions, uiTemplatePlacementOptions, worldInfoPositionOptions, getPresetRoleLabel, getPresetRoleDisplayLabel, getPresetRoleBadgeClass, getSortableItemKey, regexScripts, worldInfo,
+            worldInfoImportModal, worldInfoImportPreviewPlan, closeWorldInfoImportModal, confirmWorldInfoImport,
             activeTools, activeToolAggressivenessOptions: ACTIVE_TOOL_AGGRESSIVENESS_OPTIONS, editingActiveTool, normalizeActiveTools, isWebActiveTool, getActiveToolDisplayDescription, getActiveToolResultCountMin, getActiveToolResultCountMax,
             getToolCallModeText, hasThinkingOrTools, isMessageThinkingOrRunning, isThinkingSummaryOpen, toggleThinkingSummary, markThinkingSummaryDetailOpened, getTimelineSteps,
             isStyleFilterDetailsOpen, toggleStyleFilterDetails, getStyleFilterHitSegments,
@@ -9972,7 +10765,7 @@ const app = createApp({
             showQuickApiProviderSelector, allConfiguredApiProviders, quickApiProviders,
             addCustomApiProvider, removeCustomApiProvider, confirmRemoveCustomApiProvider, selectQuickApiProvider,
             channelProviderOptions, independentImageProviderOptions,
-            independentImageCountOptions, independentImageBusyIndex, independentImageModelsLoading,
+            independentImageCountOptions, independentImageReasoningOptions, normalizeIndependentImageMaxTokensInput, independentImageBusyIndex, independentImageModelsLoading,
             independentImageConfigured, fetchIndependentImageModels, handleMessageIndependentImageClick,
             fillDefaultIndependentImageInstruction, hasMessageGeneratedImages,
             chatArchiveExportModal, confirmChatArchiveExport, closeChatArchiveExportModal,
@@ -10167,23 +10960,18 @@ const app = createApp({
                 showToast('工具设置已保存', 'success');
             },
 
-            // World Info Methods
-            importWorldInfo: (event) => readJsonFileInput(event, data => {
-                let entries = [];
-                if (Array.isArray(data)) {
-                    entries = data;
-                } else if (Array.isArray(data?.entries)) {
-                    entries = data.entries;
-                } else if (data?.entries && typeof data.entries === 'object') {
-                    entries = Object.values(data.entries);
-                }
-                if (entries.length > 0) {
-                    const normalizedEntries = entries.map(normalizeWorldInfoEntry);
-                    worldInfo.value = [...worldInfo.value, ...normalizedEntries];
-                    syncWorldInfoToCurrentCharacter();
-                    showToast('世界书导入成功', 'success');
-                }
-            }, () => showToast('导入失败: 格式错误', 'error')),
+            // World Info Methods (M6 智能导入预览与三模式严格隔离；在异步读文件前先锁定目标快照)
+            importWorldInfo: (event) => {
+                const fileName = event?.target?.files?.[0]?.name || '';
+                const lockedSnapshot = captureWorldInfoTargetSnapshot();
+                readJsonFileInput(event, data => {
+                    try {
+                        openWorldInfoImportPreview(data, fileName, lockedSnapshot);
+                    } catch (err) {
+                        showToast(err?.message || '导入失败: 格式错误', 'error', 5000);
+                    }
+                }, () => showToast('导入失败: JSON 文件损坏或格式错误', 'error'));
+            },
             createWorldInfo: () => {
                 editingWorldInfo.id = undefined;
                 editingWorldInfo.data = {

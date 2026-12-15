@@ -101,6 +101,16 @@
     const legacyStorageKey = (name) => `${LEGACY_STORAGE_PREFIX}${name}`;
     const scopedStorageKey = (name, id) => `${storageKey(name)}_${id}`;
     const legacyScopedStorageKey = (name, id) => `${legacyStorageKey(name)}_${id}`;
+    const LEGACY_TOMBSTONE_KEY = storageKey('__legacy_tombstones');
+
+    const readLegacyTombstones = async () => {
+        try {
+            const list = await dbGet(LEGACY_TOMBSTONE_KEY);
+            return new Set(Array.isArray(list) ? list.map(k => String(k)) : []);
+        } catch {
+            return new Set();
+        }
+    };
 
     const dbSetTo = (targetDb, key, value, options) => new Promise((resolve, reject) => {
         const request = targetDb.transaction(['store'], 'readwrite')
@@ -142,6 +152,8 @@
     const dbGetWithLegacy = async (key, oldKey) => {
         const value = await dbGet(key);
         if (value !== undefined || !legacyDb) return value;
+        const tombstones = await readLegacyTombstones();
+        if (tombstones.has(getStorageLogicalKey(key))) return undefined;
         const legacyValue = await dbGetFrom(legacyDb, oldKey);
         if (legacyValue !== undefined) await dbSet(key, legacyValue);
         return legacyValue;
@@ -159,12 +171,83 @@
         if (legacyDb) await dbDeleteFrom(legacyDb, oldKey);
     };
 
-    const readStorageKeys = (targetDb) => new Promise((resolve, reject) => {
-        if (!targetDb) return resolve([]);
-        const request = targetDb.transaction(['store'], 'readonly').objectStore('store').getAllKeys();
-        request.onsuccess = () => resolve(request.result.map(key => String(key)));
-        request.onerror = () => reject(request.error);
-    });
+    const readStorageKeys = async (targetDb) => {
+        if (!targetDb) return [];
+        const keys = await new Promise((resolve, reject) => {
+            const request = targetDb.transaction(['store'], 'readonly').objectStore('store').getAllKeys();
+            request.onsuccess = () => resolve(request.result.map(key => String(key)));
+            request.onerror = () => reject(request.error);
+        });
+        if (targetDb === legacyDb) {
+            const tombstones = await readLegacyTombstones();
+            return keys.filter(k => !tombstones.has(getStorageLogicalKey(k)));
+        }
+        return keys;
+    };
+
+    // [M4 P1-1] 主库单事务原子提交 + 旧库墓碑防复活：任一步失败立即 tx.abort() 整体回滚。
+    const batchCommitMainStorage = async ({ writes = [], deletes = [], deletedLegacyLogicalKeys = [] } = {}) => {
+        if (!mainDb) await initDB();
+        const existingTombstones = await readLegacyTombstones();
+        const nextTombstones = new Set(existingTombstones);
+        deletedLegacyLogicalKeys.forEach(lk => { if (lk) nextTombstones.add(String(lk)); });
+        deletes.forEach(lk => { if (lk) nextTombstones.add(String(lk)); });
+        writes.forEach(item => { if (item?.logicalKey) nextTombstones.delete(String(item.logicalKey)); });
+
+        const preparedWrites = writes.map(item => ({
+            key: storageKey(item.logicalKey),
+            value: item.clone === false ? item.value : cloneForStorage(item.value)
+        }));
+        const preparedDeletes = deletes.map(lk => storageKey(lk));
+        const tombstonePayload = [...nextTombstones];
+
+        const runTx = (db) => new Promise((resolve, reject) => {
+            let settled = false;
+            const fail = (err) => {
+                if (settled) return;
+                settled = true;
+                try { tx.abort(); } catch (_) { }
+                reject(err || new Error('事务提交失败'));
+            };
+            let tx;
+            try {
+                tx = db.transaction(['store'], 'readwrite');
+                const store = tx.objectStore('store');
+                tx.oncomplete = () => { if (!settled) { settled = true; resolve(); } };
+                tx.onabort = () => { if (!settled) { settled = true; reject(tx.error || new Error('事务已中止回滚')); } };
+                tx.onerror = () => fail(tx.error);
+
+                preparedWrites.forEach(({ key, value }) => {
+                    const req = store.put(value, key);
+                    req.onerror = (ev) => fail(ev?.target?.error || req.error);
+                });
+                preparedDeletes.forEach(key => {
+                    const req = store.delete(key);
+                    req.onerror = (ev) => fail(ev?.target?.error || req.error);
+                });
+                const tReq = store.put(tombstonePayload, LEGACY_TOMBSTONE_KEY);
+                tReq.onerror = (ev) => fail(ev?.target?.error || tReq.error);
+            } catch (syncErr) {
+                if (tx) try { tx.abort(); } catch (_) { }
+                if (!settled) { settled = true; reject(syncErr); }
+            }
+        });
+
+        try {
+            await runTx(mainDb);
+        } catch (error) {
+            if (!isDatabaseClosingError(error)) throw error;
+            await reopenMainDB();
+            await runTx(mainDb);
+        }
+
+        if (legacyDb && (deletedLegacyLogicalKeys.length || deletes.length)) {
+            const legacyTargets = new Set([...deletedLegacyLogicalKeys, ...deletes].filter(Boolean));
+            for (const lk of legacyTargets) {
+                try { await dbDeleteFrom(legacyDb, legacyStorageKey(lk)); } catch (_) { }
+            }
+        }
+    };
 
     const getStorageLogicalKey = (key) => {
         const value = String(key || '');
@@ -174,6 +257,7 @@
     };
 
     window.RPHubStorage = Object.freeze({
+        batchCommitMainStorage,
         cloneForStorage,
         deleteScopedStoredValue: (name, id) => dbDeleteWithLegacy(scopedStorageKey(name, id), legacyScopedStorageKey(name, id)),
         deleteStoredValue: (name) => dbDeleteWithLegacy(storageKey(name), legacyStorageKey(name)),
@@ -184,10 +268,14 @@
         getStorageLogicalKey,
         initDB,
         isDatabaseClosingError,
+        LEGACY_TOMBSTONE_KEY,
+        readLegacyTombstones,
         readStorageKeys,
+        scopedStorageKey,
         setScopedStoredValue: (name, id, value, options = {}) => dbSet(scopedStorageKey(name, id), value, options),
         setWritesPaused: (paused) => { writesPaused = paused; },
         setStoredValue: (name, value, options = {}) => dbSet(storageKey(name), value, options),
+        storageKey,
         unwrapForStorage
     });
 })();

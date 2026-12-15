@@ -421,7 +421,10 @@
             });
             tokenUsageHistory.value.unshift(record);
             const apiKey = String(meta.apiKey ?? getApiKey() ?? '').trim();
-            if (record.apiUrl && apiKey) fetchLatestQuota(record, apiKey);
+            const isGeminiApi = meta.protocol === 'gemini'
+                || /generativelanguage\.googleapis\.com/i.test(String(record.apiUrl || ''))
+                || (window.RPHubApiUtils?.resolveApiProtocol?.(record.apiUrl, meta.apiFormat) === 'gemini');
+            if (record.apiUrl && apiKey && !isGeminiApi) fetchLatestQuota(record, apiKey);
             saveTokenUsageHistoryNow().catch(error => console.error('Token usage history save failed:', error));
         };
         const clearTokenUsageHistory = () => {

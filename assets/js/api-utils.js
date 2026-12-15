@@ -1,12 +1,95 @@
 // Shared model API transport for chat, memory, templates and standalone pages.
+// Supports OpenAI-compatible endpoints (including Google /v1beta/openai) and Google Gemini native REST API.
 (function () {
     const { extractApiErrorMessage, formatApiErrorMessage, getApiUsagePayload } = window.RPHubUtils;
     const { extractNativeReasoning, isNativeReasoningPart } = window.RPHubCardUtils;
-    const buildApiEndpoint = (baseUrl, path) => {
-        const root = String(baseUrl || '').replace(/\/+$/, '');
-        const apiRoot = /\/v1$/i.test(root) ? root : `${root}/v1`;
-        return `${apiRoot}/${path}`;
+
+    const ALLOWED_API_FORMATS = new Set(['auto', 'openai', 'gemini']);
+    const GEMINI_SAFETY_CATEGORIES = [
+        'HARM_CATEGORY_HARASSMENT',
+        'HARM_CATEGORY_HATE_SPEECH',
+        'HARM_CATEGORY_SEXUALLY_EXPLICIT',
+        'HARM_CATEGORY_DANGEROUS_CONTENT'
+    ];
+    const GEMINI_MAX_MODEL_PAGES = 5;
+
+    const normalizeApiFormat = (value) => {
+        const v = String(value || '').trim().toLowerCase();
+        return ALLOWED_API_FORMATS.has(v) ? v : 'auto';
     };
+
+    const stripKnownApiTail = (rawUrl) => {
+        let root = String(rawUrl || '').trim().replace(/\/+$/, '');
+        if (!root) return '';
+        root = root.replace(/\/(?:chat\/completions|models|embeddings)$/i, '').replace(/\/+$/, '');
+        return root;
+    };
+
+    const resolveApiProtocol = (baseUrl, explicitFormat = 'auto') => {
+        const fmt = normalizeApiFormat(explicitFormat);
+        if (fmt === 'openai' || fmt === 'gemini') return fmt;
+        const cleaned = stripKnownApiTail(baseUrl);
+        if (!cleaned) return 'openai';
+        let hostname = '';
+        let pathname = '';
+        try {
+            const parsed = new URL(cleaned);
+            hostname = parsed.hostname.toLowerCase();
+            pathname = parsed.pathname.replace(/\/+$/, '');
+        } catch (_) {
+            pathname = cleaned.replace(/^[a-z]+:\/\/[^/]*/i, '').replace(/\/+$/, '');
+        }
+        if (/\/openai(?:\/|$)/i.test(pathname)) return 'openai';
+        if (hostname === 'generativelanguage.googleapis.com') return 'gemini';
+        if (/\/v1(?:beta|alpha)$/i.test(pathname)) return 'gemini';
+        return 'openai';
+    };
+
+    const isGoogleOpenAiCompatEndpoint = (url, protocol = 'openai') => {
+        if (protocol !== 'openai') return false;
+        const text = String(url || '').trim();
+        if (!text) return false;
+        try {
+            const parsed = new URL(text);
+            const host = parsed.hostname.toLowerCase();
+            const pathname = parsed.pathname.toLowerCase();
+            return host === 'generativelanguage.googleapis.com' || /\/v1beta\/openai(?:\/|$)/i.test(pathname);
+        } catch (_) {
+            return /generativelanguage\.googleapis\.com/i.test(text) || /\/v1beta\/openai(?:\/|$)/i.test(text);
+        }
+    };
+
+    const buildOpenAiApiRoot = (baseUrl) => {
+        const root = stripKnownApiTail(baseUrl);
+        if (!root) return '';
+        if (/\/(?:v\d+(?:beta|alpha)?|openai)(?:\/openai)?$/i.test(root)) {
+            return root;
+        }
+        return `${root}/v1`;
+    };
+
+    const buildGeminiApiRoot = (baseUrl) => {
+        const root = stripKnownApiTail(baseUrl);
+        if (!root) return '';
+        if (/\/v\d+(?:beta|alpha)?$/i.test(root)) {
+            return root;
+        }
+        return `${root}/v1beta`;
+    };
+
+    const buildApiEndpoint = (baseUrl, path) => {
+        const apiRoot = buildOpenAiApiRoot(baseUrl);
+        if (!apiRoot) return '';
+        const cleanPath = String(path || '').replace(/^\/+/, '');
+        return cleanPath ? `${apiRoot}/${cleanPath}` : apiRoot;
+    };
+
+    const normalizeProtocolBaseUrl = (baseUrl, explicitFormat = 'auto') => {
+        const protocol = resolveApiProtocol(baseUrl, explicitFormat);
+        return protocol === 'gemini' ? buildGeminiApiRoot(baseUrl) : buildOpenAiApiRoot(baseUrl);
+    };
+
+    const cleanGeminiModelId = (model) => String(model || '').trim().replace(/^models\//i, '');
 
     const buildUserInputToolMessages = (text, callId) => [
         {
@@ -31,9 +114,11 @@
         if (error) throw new Error(error);
         return data;
     };
+
     const readTextContent = value => Array.isArray(value)
         ? value.filter(part => !isNativeReasoningPart(part)).map(part => part?.text || part?.content || '').join('')
         : String(value || '');
+
     // 仅用于日志：合并响应字段，不提取正文或解码工具参数。
     const mergeResponseDelta = (previous = {}, delta = {}, append = true) => {
         const merged = { ...previous };
@@ -63,6 +148,7 @@
         }
         return merged;
     };
+
     const replyTool = {
         type: 'function',
         function: {
@@ -75,6 +161,18 @@
                 additionalProperties: false
             }
         }
+    };
+
+    const buildAuthHeaders = (apiKey, protocol, hasBody) => {
+        const headers = {};
+        if (hasBody) headers['Content-Type'] = 'application/json';
+        if (protocol === 'gemini') {
+            headers['x-goog-api-key'] = apiKey;
+        } else {
+            headers.Authorization = `Bearer ${apiKey}`;
+            if (!hasBody) headers['Content-Type'] = 'application/json';
+        }
+        return headers;
     };
 
     // 超时按“多久没有响应”计算，持续输出的长回复不会因总时长被中断。
@@ -90,11 +188,13 @@
         if (options.signal?.aborted) abort();
         else options.signal?.addEventListener('abort', abort, { once: true });
         touch();
+        const protocol = options.protocol === 'gemini' ? 'gemini' : 'openai';
+        const hasBody = options.body !== undefined;
         try {
             const response = await fetch(options.url, {
-                method: options.body === undefined ? 'GET' : 'POST',
-                headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${options.apiKey}` },
-                ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
+                method: hasBody ? 'POST' : 'GET',
+                headers: buildAuthHeaders(options.apiKey, protocol, hasBody),
+                ...(hasBody ? { body: JSON.stringify(options.body) } : {}),
                 signal: controller.signal
             });
             touch();
@@ -103,7 +203,23 @@
                 options.onErrorResponse?.(text);
                 let payload;
                 try { payload = JSON.parse(text); } catch (_) { }
-                throw new Error(extractApiErrorMessage(payload, response.status) || formatApiErrorMessage(response.status, text));
+                const apiError = new Error(extractApiErrorMessage(payload, response.status) || formatApiErrorMessage(response.status, text));
+                apiError.status = response.status;
+                const errObj = payload && typeof payload === 'object'
+                    ? (payload.error && typeof payload.error === 'object' ? payload.error : payload)
+                    : null;
+                if (errObj) {
+                    if (errObj.code !== undefined && errObj.code !== null && String(errObj.code).trim()) {
+                        apiError.errorCode = String(errObj.code).trim();
+                    }
+                    if (errObj.status !== undefined && errObj.status !== null && String(errObj.status).trim() && !apiError.errorCode) {
+                        apiError.errorCode = String(errObj.status).trim();
+                    }
+                    if (errObj.param !== undefined && errObj.param !== null && String(errObj.param).trim()) {
+                        apiError.errorParam = String(errObj.param).trim();
+                    }
+                }
+                throw apiError;
             }
             return await read(response, touch);
         } catch (error) {
@@ -121,12 +237,396 @@
 
     const requestJson = options => withApiResponse(options, async response => parsePayload(await response.text(), response.status));
 
+    // --- Gemini Schema & Message Conversion Helpers ---
+    const GEMINI_STRIPPED_SCHEMA_KEYS = new Set(['additionalProperties', '$schema', '$id', '$defs', 'definitions']);
+
+    const cleanGeminiSchema = (schema) => {
+        if (Array.isArray(schema)) return schema.map(cleanGeminiSchema);
+        if (!schema || typeof schema !== 'object') return schema;
+        const out = {};
+        for (const [key, value] of Object.entries(schema)) {
+            if (GEMINI_STRIPPED_SCHEMA_KEYS.has(key)) continue;
+            if (value === undefined) continue;
+            out[key] = cleanGeminiSchema(value);
+        }
+        return out;
+    };
+
+    const parseStrictJsonObject = (rawArgs, callName = '') => {
+        if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) return rawArgs;
+        if (typeof rawArgs !== 'string') {
+            throw new Error(`工具调用「${callName || 'unknown'}」参数必须是合法 JSON 对象字符串`);
+        }
+        let parsed;
+        try {
+            parsed = JSON.parse(rawArgs);
+        } catch (_) {
+            throw new Error(`工具调用「${callName || 'unknown'}」参数 JSON 解析失败，已中止回传`);
+        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw new Error(`工具调用「${callName || 'unknown'}」参数必须为 JSON 对象，已中止回传`);
+        }
+        return parsed;
+    };
+
+    const parseDataUrlToInlineData = (url) => {
+        const match = /^data:([^;,]+);base64,([\s\S]+)$/i.exec(String(url || '').trim());
+        if (!match) return null;
+        return { mimeType: match[1].trim(), data: match[2].trim() };
+    };
+
+    const convertUserContentToGeminiParts = (content) => {
+        if (typeof content === 'string') {
+            return content ? [{ text: content }] : [];
+        }
+        if (!Array.isArray(content)) return [];
+        const parts = [];
+        for (const part of content) {
+            if (!part) continue;
+            if (typeof part === 'string') {
+                if (part) parts.push({ text: part });
+                continue;
+            }
+            if (part.type === 'text' && typeof part.text === 'string') {
+                if (part.text) parts.push({ text: part.text });
+            } else if (part.type === 'image_url') {
+                const rawUrl = typeof part.image_url === 'string' ? part.image_url : part.image_url?.url;
+                const inlineData = parseDataUrlToInlineData(rawUrl);
+                if (inlineData) parts.push({ inlineData });
+            }
+        }
+        return parts;
+    };
+
+    const buildGeminiThinkingConfig = (model, reasoningEffort) => {
+        const effort = String(reasoningEffort || '').trim().toLowerCase();
+        if (!effort) return null;
+        const cleanModel = cleanGeminiModelId(model).toLowerCase();
+        if (/gemini-2\.5/.test(cleanModel)) {
+            if (effort === 'none') return { thinkingBudget: 0 };
+            if (effort === 'low' || effort === 'minimal') return { thinkingBudget: 1024, includeThoughts: true };
+            if (effort === 'medium') return { thinkingBudget: 8192, includeThoughts: true };
+            if (effort === 'high' || effort === 'max') return { thinkingBudget: 24576, includeThoughts: true };
+            return null;
+        }
+        // Gemini 3+ and general thinking models use thinkingLevel
+        if (effort === 'none' || effort === 'minimal') return { thinkingLevel: 'MINIMAL', includeThoughts: false };
+        if (effort === 'low') return { thinkingLevel: 'LOW', includeThoughts: true };
+        if (effort === 'medium') return { thinkingLevel: 'MEDIUM', includeThoughts: true };
+        if (effort === 'high' || effort === 'max') return { thinkingLevel: 'HIGH', includeThoughts: true };
+        return null;
+    };
+
+    const convertOpenAiMessagesToGemini = (messages = []) => {
+        const systemParts = [];
+        const contents = [];
+        const callIdToName = new Map();
+
+        const pushContentEntry = (role, parts, { allowMerge = true } = {}) => {
+            if (!parts.length) return;
+            const prev = contents[contents.length - 1];
+            if (allowMerge && prev && prev.role === role) {
+                prev.parts.push(...parts);
+            } else {
+                contents.push({ role, parts: [...parts] });
+            }
+        };
+
+        for (const msg of messages) {
+            if (!msg || typeof msg !== 'object') continue;
+            if (msg.role === 'system') {
+                const text = readTextContent(msg.content);
+                if (text) systemParts.push({ text });
+                continue;
+            }
+            if (msg.role === 'user') {
+                const parts = convertUserContentToGeminiParts(msg.content);
+                pushContentEntry('user', parts.length ? parts : [{ text: ' ' }], { allowMerge: true });
+                continue;
+            }
+            if (msg.role === 'assistant') {
+                const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+                toolCalls.forEach(call => {
+                    if (call?.id && call?.function?.name) callIdToName.set(call.id, call.function.name);
+                });
+                const callsById = new Map(toolCalls.filter(c => c?.id).map(c => [c.id, c]));
+                const emittedCallIds = new Set();
+                const modelParts = [];
+                let hasSignature = false;
+
+                const savedParts = Array.isArray(msg.extra_content?.gemini_parts) ? msg.extra_content.gemini_parts : null;
+                if (savedParts && savedParts.length > 0) {
+                    for (const saved of savedParts) {
+                        if (!saved || typeof saved !== 'object') continue;
+                        if (saved.kind === 'thought') {
+                            const part = { thought: true, text: String(saved.text || '') };
+                            if (saved.thoughtSignature) { part.thoughtSignature = saved.thoughtSignature; hasSignature = true; }
+                            modelParts.push(part);
+                        } else if (saved.kind === 'text') {
+                            const part = { text: String(saved.text || '') };
+                            if (saved.thoughtSignature) { part.thoughtSignature = saved.thoughtSignature; hasSignature = true; }
+                            modelParts.push(part);
+                        } else if (saved.kind === 'functionCall') {
+                            const matchedCall = (saved.callId && callsById.get(saved.callId))
+                                || toolCalls.find(c => c?.function?.name === saved.name && !emittedCallIds.has(c.id));
+                            if (!matchedCall) continue;
+                            if (matchedCall.id) emittedCallIds.add(matchedCall.id);
+                            const args = parseStrictJsonObject(matchedCall.function?.arguments, matchedCall.function?.name);
+                            const sig = matchedCall.extra_content?.google?.thought_signature || saved.thoughtSignature || '';
+                            const part = { functionCall: { name: matchedCall.function.name, args } };
+                            if (sig) { part.thoughtSignature = sig; hasSignature = true; }
+                            modelParts.push(part);
+                        }
+                    }
+                    // Append any tool_calls that were not present in savedParts
+                    for (const call of toolCalls) {
+                        if (call.id && emittedCallIds.has(call.id)) continue;
+                        const args = parseStrictJsonObject(call.function?.arguments, call.function?.name);
+                        const sig = call.extra_content?.google?.thought_signature || '';
+                        const part = { functionCall: { name: call.function.name, args } };
+                        if (sig) { part.thoughtSignature = sig; hasSignature = true; }
+                        modelParts.push(part);
+                    }
+                } else {
+                    const text = readTextContent(msg.content);
+                    if (text) modelParts.push({ text });
+                    for (const call of toolCalls) {
+                        const args = parseStrictJsonObject(call.function?.arguments, call.function?.name);
+                        const sig = call.extra_content?.google?.thought_signature || '';
+                        const part = { functionCall: { name: call.function.name, args } };
+                        if (sig) { part.thoughtSignature = sig; hasSignature = true; }
+                        modelParts.push(part);
+                    }
+                }
+
+                // Never merge model turns carrying thoughtSignature to preserve per-part signature fidelity
+                const prevHasSig = contents.length > 0 && contents[contents.length - 1].role === 'model'
+                    && contents[contents.length - 1].parts.some(p => Boolean(p.thoughtSignature));
+                pushContentEntry('model', modelParts, { allowMerge: !hasSignature && !prevHasSig });
+                continue;
+            }
+            if (msg.role === 'tool') {
+                const fnName = String(msg.name || (msg.tool_call_id ? callIdToName.get(msg.tool_call_id) : '') || '').trim();
+                if (!fnName) {
+                    throw new Error(`回传工具结果失败：找不到 tool_call_id (${msg.tool_call_id || ''}) 对应的函数名`);
+                }
+                let responseVal = msg.content;
+                if (typeof responseVal === 'string') {
+                    try {
+                        const parsed = JSON.parse(responseVal);
+                        responseVal = parsed;
+                    } catch (_) { /* Keep string */ }
+                }
+                const responseObj = { result: responseVal };
+                pushContentEntry('user', [{ functionResponse: { name: fnName, response: responseObj } }], { allowMerge: true });
+            }
+        }
+
+        return { systemParts, contents };
+    };
+
+    const mapGeminiFinishReason = (reason) => {
+        const upper = String(reason || '').trim().toUpperCase();
+        if (!upper) return null;
+        if (upper === 'STOP') return 'stop';
+        if (upper === 'MAX_TOKENS') return 'length';
+        if (['SAFETY', 'RECITATION', 'PROHIBITED_CONTENT', 'BLOCKLIST', 'SPII', 'IMAGE_SAFETY'].includes(upper)) {
+            return 'content_filter';
+        }
+        return upper.toLowerCase();
+    };
+
+    const mapGeminiUsage = (meta) => {
+        if (!meta || typeof meta !== 'object') return null;
+        const promptTokens = Number(meta.promptTokenCount) || 0;
+        const candidatesTokens = Number(meta.candidatesTokenCount) || 0;
+        const thoughtsTokens = Number(meta.thoughtsTokenCount) || 0;
+        const completionTokens = candidatesTokens + thoughtsTokens;
+        const totalTokens = Number(meta.totalTokenCount) || (promptTokens + completionTokens);
+        const cachedTokens = Number(meta.cachedContentTokenCount) || 0;
+        return {
+            prompt_tokens: promptTokens,
+            completion_tokens: completionTokens,
+            total_tokens: totalTokens,
+            ...(thoughtsTokens > 0 ? { completion_tokens_details: { reasoning_tokens: thoughtsTokens } } : {}),
+            ...(cachedTokens > 0 ? { prompt_tokens_details: { cached_tokens: cachedTokens } } : {})
+        };
+    };
+
+    const shouldRetryGeminiWithoutThinkingConfig = (error, sentThinkingConfig, emittedAnyOutput, signal) => {
+        if (!sentThinkingConfig) return false;
+        if (emittedAnyOutput || signal?.aborted) return false;
+        if (error?.status !== 400) return false;
+        const code = String(error?.errorCode || '').trim().toLowerCase();
+        const codeTokens = new Set(code.split(/[^a-z0-9]+/).filter(Boolean));
+        const msg = String(error?.message || '');
+        const msgLower = msg.toLowerCase();
+        if (codeTokens.has('missing') || codeTokens.has('required') || codeTokens.has('insufficient') || codeTokens.has('quota')) {
+            return false;
+        }
+        if (/(?:missing\s+(?:required\s+)?(?:parameter|field|value)|is\s+required|must\s+be\s+provided|insufficient\s+(?:credits|quota|balance))/i.test(msgLower)) {
+            return false;
+        }
+        const mentionsThinking = /\b(?:thinkingConfig|thinking_config|thinkingBudget|thinking_budget|thinkingLevel|thinking_level|includeThoughts|include_thoughts)\b/i.test(msg);
+        if (!mentionsThinking) return false;
+        return /(?:unsupported|unknown|unrecognized|not\s+supported|not\s+allowed|invalid|cannot\s+find\s+field|unexpected|not\s+enabled|budget\s+is\s+not|level\s+is\s+not|不支持)/i.test(msgLower);
+    };
+
+    // --- Models List (OpenAI & Gemini with pagination + slot filtering) ---
+    const requestModels = async ({ baseUrl, apiKey, apiFormat = 'auto', slot = 'chat', signal } = {}) => {
+        const protocol = resolveApiProtocol(baseUrl, apiFormat);
+        if (protocol !== 'gemini') {
+            const url = buildApiEndpoint(baseUrl, 'models');
+            return requestJson({ url, apiKey, signal, protocol: 'openai' });
+        }
+        const root = buildGeminiApiRoot(baseUrl);
+        const byId = new Map();
+        const seenTokens = new Set();
+        let pageToken = '';
+
+        for (let pageIndex = 0; pageIndex < GEMINI_MAX_MODEL_PAGES; pageIndex++) {
+            const url = `${root}/models?pageSize=200${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`;
+            const page = await requestJson({ url, apiKey, signal, protocol: 'gemini' });
+            const models = Array.isArray(page?.models) ? page.models : [];
+            for (const item of models) {
+                if (!item || typeof item !== 'object') continue;
+                const id = cleanGeminiModelId(item.name || item.id);
+                if (!id || byId.has(id)) continue;
+                const methods = Array.isArray(item.supportedGenerationMethods) ? item.supportedGenerationMethods : null;
+                byId.set(id, {
+                    id,
+                    display_name: String(item.displayName || id),
+                    ...(methods ? { supportedGenerationMethods: methods } : {})
+                });
+            }
+            const nextToken = typeof page?.nextPageToken === 'string' ? page.nextPageToken.trim() : '';
+            if (!nextToken || seenTokens.has(nextToken)) break;
+            seenTokens.add(nextToken);
+            pageToken = nextToken;
+        }
+
+        const allModels = [...byId.values()];
+        const filtered = allModels.filter(model => {
+            const methods = model.supportedGenerationMethods;
+            if (!Array.isArray(methods) || methods.length === 0) return true;
+            if (slot === 'embedding' || slot === 'memoryEmbeddingModel') {
+                return methods.includes('embedContent') || methods.includes('batchEmbedContents');
+            }
+            return methods.includes('generateContent');
+        });
+        return { data: filtered };
+    };
+
+    // --- Embeddings (OpenAI & Gemini :embedContent / :batchEmbedContents with strict fallback) ---
+    const isGeminiBatchUnsupportedError = (error) => {
+        const status = error?.status;
+        if (status === 405 || status === 501) return true;
+        if (status === 404 || status === 400) {
+            const msg = String(error?.message || '').toLowerCase();
+            return /(?:^|[\s:'"`(/])(?:(?:unknown|unrecognized|unsupported|unimplemented)\s+(?:method|action|endpoint|route|operation|rpc)\s+['"`]?batchembedcontents['"`]?|(?:method\s+)?['"`]?batchembedcontents['"`]?\s+(?:method\s+)?(?:is\s+)?(?:not\s+(?:found|supported|allowed|implemented)|unsupported|unimplemented))(?=$|[\s.,;!?)`'"/])/i.test(msg);
+        }
+        return false;
+    };
+
+    const formatSafeApiFailureSummary = (error) => {
+        if (!error) return '请求失败';
+        if (error.name === 'AbortError') return '已取消';
+        if (error.name === 'TimeoutError') return '响应超时';
+        if (error.retryableEmptyToolReply) return '空工具回复';
+        if (Number.isInteger(error.status)) {
+            if (error.status === 401 || error.status === 403) return `鉴权失败 (HTTP ${error.status})`;
+            if (error.status === 404) return '接口或模型不存在 (HTTP 404)';
+            if (error.status === 429) return '请求限流或额度不足 (HTTP 429)';
+            if (error.status === 400) return '请求参数错误 (HTTP 400)';
+            if (error.status >= 500) return `服务端异常 (HTTP ${error.status})`;
+            return `HTTP ${error.status} 请求失败`;
+        }
+        return '接口返回异常';
+    };
+
+    const requestEmbeddings = async ({ baseUrl, apiKey, apiFormat = 'auto', model, inputs, signal } = {}) => {
+        const protocol = resolveApiProtocol(baseUrl, apiFormat);
+        const list = Array.isArray(inputs) ? inputs : [inputs];
+        if (protocol !== 'gemini') {
+            return requestJson({
+                url: buildApiEndpoint(baseUrl, 'embeddings'),
+                apiKey,
+                signal,
+                protocol: 'openai',
+                body: { model, input: list.length === 1 ? list[0] : list }
+            });
+        }
+
+        const root = buildGeminiApiRoot(baseUrl);
+        const cleanModel = cleanGeminiModelId(model);
+        const modelPath = `models/${cleanModel}`;
+
+        const embedSingle = async (text) => {
+            const resp = await requestJson({
+                url: `${root}/models/${encodeURIComponent(cleanModel)}:embedContent`,
+                apiKey,
+                signal,
+                protocol: 'gemini',
+                body: { model: modelPath, content: { parts: [{ text }] } }
+            });
+            const values = resp?.embedding?.values;
+            if (!Array.isArray(values) || values.length === 0) {
+                throw new Error('Gemini 向量接口未返回有效向量数组');
+            }
+            return { values, usage: mapGeminiUsage(resp?.usageMetadata) };
+        };
+
+        if (list.length === 1) {
+            const one = await embedSingle(list[0]);
+            return { data: [{ index: 0, embedding: one.values }], usage: one.usage };
+        }
+
+        try {
+            const resp = await requestJson({
+                url: `${root}/models/${encodeURIComponent(cleanModel)}:batchEmbedContents`,
+                apiKey,
+                signal,
+                protocol: 'gemini',
+                body: {
+                    requests: list.map(text => ({
+                        model: modelPath,
+                        content: { parts: [{ text }] }
+                    }))
+                }
+            });
+            const rows = Array.isArray(resp?.embeddings) ? resp.embeddings : [];
+            if (rows.length !== list.length) {
+                throw new Error('Gemini 批量向量接口返回条数与请求不一致');
+            }
+            return {
+                data: rows.map((row, index) => ({ index, embedding: Array.isArray(row?.values) ? row.values : [] })),
+                usage: mapGeminiUsage(resp?.usageMetadata)
+            };
+        } catch (batchErr) {
+            if (signal?.aborted || batchErr?.name === 'AbortError' || !isGeminiBatchUnsupportedError(batchErr)) {
+                throw batchErr;
+            }
+            const data = [];
+            for (let i = 0; i < list.length; i++) {
+                if (signal?.aborted) {
+                    const abortErr = new Error('Aborted');
+                    abortErr.name = 'AbortError';
+                    throw abortErr;
+                }
+                const one = await embedSingle(list[i]);
+                data.push({ index: i, embedding: one.values });
+            }
+            return { data, usage: null };
+        }
+    };
+
+    // --- Chat Completion (OpenAI & Gemini Native) ---
     const requestChatCompletionOnce = async (options, attempt) => {
         const startedAt = Date.now();
         const logResponse = options.logResponse || options.replyInTool;
         let rawResponse = '';
         let streamResponse = null;
-        const result = { content: '', reasoning: '', toolCalls: [], assistantMessage: null, usage: null, finishReason: null, isStream: false };
+        const result = { content: '', reasoning: '', refusal: '', toolCalls: [], assistantMessage: null, usage: null, finishReason: null, isStream: false };
         let receivedPayload = false;
         let pendingContent = '';
         let pendingReasoning = '';
@@ -140,8 +640,13 @@
         let plainContent = '';
         let refusal = '';
         let failure = null;
+        let delegatedRetry = false;
         let replyPosition = null;
         let replyClosed = false;
+        let emittedAnyOutput = false;
+        let geminiCallSeq = 0;
+        const geminiPartsLog = [];
+
         const invalidReply = () => new Error('输出正文工具的参数格式错误，应为仅含 content 字符串的 JSON 对象');
         // 只解码已经收齐的字符串字符，JSON 外壳和未收齐的转义不会进入正文。
         const readReplyDelta = () => {
@@ -183,6 +688,11 @@
             }
             return text;
         };
+
+        const protocol = options.protocol === 'gemini' || options.protocol === 'openai'
+            ? options.protocol
+            : resolveApiProtocol(options.baseUrl || options.url, options.apiFormat);
+
         const finish = () => {
             const nativeCalls = toolSnapshot();
             const replyCalls = nativeCalls.filter(call => call.function.name === replyTool.function.name);
@@ -194,8 +704,18 @@
                     || new Set(result.toolCalls.map(call => call.id)).size !== result.toolCalls.length) {
                     throw new Error('API 返回的工具调用不完整或混用了回复工具，请重新尝试');
                 }
-                result.assistantMessage = { role: 'assistant', content: plainContent || null, ...assistantMetadata,
-                    tool_calls: result.toolCalls.map(({ index, ...call }) => call) };
+                if (protocol === 'gemini' && geminiPartsLog.length > 0) {
+                    assistantMetadata.extra_content = {
+                        ...(assistantMetadata.extra_content && typeof assistantMetadata.extra_content === 'object' ? assistantMetadata.extra_content : {}),
+                        gemini_parts: geminiPartsLog.map(p => ({ ...p }))
+                    };
+                }
+                result.assistantMessage = {
+                    role: 'assistant',
+                    content: plainContent || null,
+                    ...assistantMetadata,
+                    tool_calls: result.toolCalls.map(({ index, ...call }) => call)
+                };
                 if (options.replyInTool) {
                     pendingContent += plainContent;
                     result.content = plainContent;
@@ -233,7 +753,8 @@
             }
             return result;
         };
-        const accept = data => {
+
+        const acceptOpenAi = data => {
             if (streamResponse) {
                 const { choices = [], ...metadata } = data;
                 streamResponse = mergeResponseDelta(streamResponse, metadata);
@@ -257,6 +778,7 @@
             const reasoning = extractNativeReasoning(message) || extractNativeReasoning(choice);
             plainContent += content;
             refusal += readTextContent(message.refusal);
+            result.refusal = refusal;
             // 保留转接接口返回的签名和推理字段，原样用于本轮工具结果回传，不混进聊天正文。
             for (const key of ['reasoning_content', 'reasoning', 'reasoning_details', 'extra_content']) {
                 if (message[key] == null) continue;
@@ -281,31 +803,175 @@
                 }
                 if (part.extra_content) call.extra_content = { ...call.extra_content, ...part.extra_content };
                 toolsChanged = true;
+                emittedAnyOutput = true;
             }
             if (options.replyInTool) content = readReplyDelta();
+            if (content) emittedAnyOutput = true;
             result.content += content;
             result.reasoning += reasoning;
             result.finishReason = choice.finish_reason ?? result.finishReason;
             pendingContent += content;
             pendingReasoning += reasoning;
         };
+
+        const pushGeminiPartLog = (kind, text, sig) => {
+            const last = geminiPartsLog[geminiPartsLog.length - 1];
+            if (!sig && last && last.kind === kind && !last.thoughtSignature) {
+                last.text += text;
+            } else {
+                geminiPartsLog.push({ kind, text, ...(sig ? { thoughtSignature: sig } : {}) });
+            }
+        };
+
+        const acceptGemini = data => {
+            if (!data || typeof data !== 'object') return;
+            receivedPayload = true;
+            const mappedUsage = mapGeminiUsage(data.usageMetadata);
+            if (mappedUsage) result.usage = mappedUsage;
+
+            // Priority 1: promptFeedback.blockReason (even when candidates is empty/absent)
+            if (data.promptFeedback?.blockReason) {
+                result.finishReason = 'content_filter';
+                return;
+            }
+
+            const candidate = Array.isArray(data.candidates) ? data.candidates[0] : null;
+            if (!candidate) return;
+            const mappedReason = mapGeminiFinishReason(candidate.finishReason);
+            if (mappedReason) result.finishReason = mappedReason;
+
+            const parts = Array.isArray(candidate.content?.parts) ? candidate.content.parts : [];
+            let chunkText = '';
+            let chunkReasoning = '';
+
+            for (const part of parts) {
+                if (!part || typeof part !== 'object') continue;
+                const sig = String(part.thoughtSignature || part.thought_signature || '');
+                if (part.thought === true && typeof part.text === 'string') {
+                    chunkReasoning += part.text;
+                    pushGeminiPartLog('thought', part.text, sig);
+                    continue;
+                }
+                if (part.functionCall && typeof part.functionCall === 'object') {
+                    const fc = part.functionCall;
+                    const idx = geminiCallSeq++;
+                    const fnName = String(fc.name || '').trim();
+                    if (!fnName) throw new Error('Gemini 返回了缺少名称的工具调用');
+                    const callId = (typeof fc.id === 'string' && fc.id.trim()) ? fc.id.trim() : `gemini_call_${idx + 1}`;
+                    const argsObj = fc.args === undefined ? {} : fc.args;
+                    if (typeof argsObj !== 'string' && (!argsObj || typeof argsObj !== 'object' || Array.isArray(argsObj))) {
+                        throw new Error('Gemini 返回了非法的工具调用参数');
+                    }
+                    const argsStr = typeof argsObj === 'string' ? argsObj : JSON.stringify(argsObj);
+                    const callEntry = {
+                        id: callId,
+                        type: 'function',
+                        function: { name: fnName, arguments: argsStr },
+                        ...(sig ? { extra_content: { google: { thought_signature: sig } } } : {})
+                    };
+                    calls.set(idx, callEntry);
+                    geminiPartsLog.push({ kind: 'functionCall', callId, name: fnName, ...(sig ? { thoughtSignature: sig } : {}) });
+                    toolsChanged = true;
+                    emittedAnyOutput = true;
+                    continue;
+                }
+                if (typeof part.text === 'string') {
+                    chunkText += part.text;
+                    pushGeminiPartLog('text', part.text, sig);
+                }
+            }
+
+            plainContent += chunkText;
+            let visibleDelta = chunkText;
+            if (options.replyInTool) {
+                visibleDelta = readReplyDelta();
+            }
+            if (visibleDelta) emittedAnyOutput = true;
+            result.content += visibleDelta;
+            result.reasoning += chunkReasoning;
+            pendingContent += visibleDelta;
+            pendingReasoning += chunkReasoning;
+        };
+
+        const accept = protocol === 'gemini' ? acceptGemini : acceptOpenAi;
+
         try {
             options.onBeforeRequest?.();
+            // Synthesize tools (including output_reply when replyInTool is enabled) BEFORE protocol-specific serialization
             const tools = [...(options.tools || []), ...(options.replyInTool && !options.requireTool ? [replyTool] : [])];
-            return await withApiResponse({ ...options, onErrorResponse: text => {
-                if (logResponse) rawResponse = text;
-            }, body: {
-                model: options.model, messages: options.messages, temperature: options.temperature,
-                ...(options.reasoningEffort ? { reasoning_effort: options.reasoningEffort } : {}),
-                ...(tools.length ? {
-                    tools,
-                    tool_choice: options.requireTool || (options.replyInTool && options.tools?.length) ? 'required'
-                        : options.replyInTool ? { type: 'function', function: { name: replyTool.function.name } } : 'auto',
-                    parallel_tool_calls: false
-                } : {}),
-                stream: !!options.stream,
-                ...(options.stream ? { stream_options: { include_usage: true } } : {})
-            } }, async (response, touch) => {
+            const toolChoice = options.requireTool || (options.replyInTool && options.tools?.length) ? 'required'
+                : options.replyInTool ? { type: 'function', function: { name: replyTool.function.name } } : 'auto';
+
+            let targetUrl;
+            let requestBody;
+            let sentThinkingConfig = false;
+
+            if (protocol === 'gemini') {
+                const root = buildGeminiApiRoot(options.baseUrl || options.url);
+                const cleanModel = cleanGeminiModelId(options.model);
+                targetUrl = options.stream
+                    ? `${root}/models/${encodeURIComponent(cleanModel)}:streamGenerateContent?alt=sse`
+                    : `${root}/models/${encodeURIComponent(cleanModel)}:generateContent`;
+
+                const { systemParts, contents } = convertOpenAiMessagesToGemini(options.messages);
+                const generationConfig = {};
+                if (options.temperature !== undefined) generationConfig.temperature = options.temperature;
+                if (Number.isInteger(options.maxTokens) && options.maxTokens > 0) generationConfig.maxOutputTokens = options.maxTokens;
+                if (!options._omitThinkingConfig && options.reasoningEffort) {
+                    const thinkingConfig = buildGeminiThinkingConfig(options.model, options.reasoningEffort);
+                    if (thinkingConfig) {
+                        generationConfig.thinkingConfig = thinkingConfig;
+                        sentThinkingConfig = true;
+                    }
+                }
+
+                requestBody = {
+                    contents,
+                    ...(systemParts.length ? { systemInstruction: { parts: systemParts } } : {}),
+                    ...(Object.keys(generationConfig).length ? { generationConfig } : {}),
+                    safetySettings: GEMINI_SAFETY_CATEGORIES.map(category => ({ category, threshold: 'BLOCK_NONE' }))
+                };
+
+                if (tools.length) {
+                    requestBody.tools = [{
+                        functionDeclarations: tools.map(t => ({
+                            name: t.function.name,
+                            description: t.function.description || '',
+                            ...(t.function.parameters ? { parameters: cleanGeminiSchema(t.function.parameters) } : {})
+                        }))
+                    }];
+                    const fnConfig = toolChoice === 'required'
+                        ? { mode: 'ANY' }
+                        : (typeof toolChoice === 'object' && toolChoice?.function?.name
+                            ? { mode: 'ANY', allowedFunctionNames: [toolChoice.function.name] }
+                            : { mode: 'AUTO' });
+                    requestBody.toolConfig = { functionCallingConfig: fnConfig };
+                }
+            } else {
+                targetUrl = options.url || buildApiEndpoint(options.baseUrl, 'chat/completions');
+                const omitParallelToolCalls = isGoogleOpenAiCompatEndpoint(targetUrl, 'openai');
+                requestBody = {
+                    model: options.model,
+                    messages: options.messages,
+                    temperature: options.temperature,
+                    ...(options.reasoningEffort ? { reasoning_effort: options.reasoningEffort } : {}),
+                    ...(Number.isInteger(options.maxTokens) && options.maxTokens > 0 ? { max_tokens: options.maxTokens } : {}),
+                    ...(tools.length ? {
+                        tools,
+                        tool_choice: toolChoice,
+                        ...(omitParallelToolCalls ? {} : { parallel_tool_calls: false })
+                    } : {}),
+                    stream: !!options.stream,
+                    ...(options.stream ? { stream_options: { include_usage: true } } : {})
+                };
+            }
+
+            return await withApiResponse({
+                ...options,
+                protocol,
+                url: targetUrl,
+                body: requestBody
+            }, async (response, touch) => {
                 const eventStream = response.headers.get('content-type')?.includes('text/event-stream');
                 let rawText;
                 if (!eventStream) {
@@ -324,9 +990,14 @@
                 let flushPromise = Promise.resolve();
                 const flush = () => {
                     if (!result.isStream || (!pendingContent && !pendingReasoning && !toolsChanged)) return;
-                    const delta = { content: pendingContent, reasoning: pendingReasoning,
-                        ...(toolsChanged ? { toolCalls: toolSnapshot().filter(call => call.function.name
-                            && !(options.replyInTool && replyTool.function.name.startsWith(call.function.name))) } : {}) };
+                    const delta = {
+                        content: pendingContent,
+                        reasoning: pendingReasoning,
+                        ...(toolsChanged ? {
+                            toolCalls: toolSnapshot().filter(call => call.function.name
+                                && !(options.replyInTool && replyTool.function.name.startsWith(call.function.name)))
+                        } : {})
+                    };
                     pendingContent = pendingReasoning = '';
                     toolsChanged = false;
                     flushPromise = flushPromise.then(() => options.onDelta?.(delta));
@@ -388,13 +1059,39 @@
                 }
             });
         } catch (error) {
+            if (protocol === 'gemini' && !options._omitThinkingConfig
+                && shouldRetryGeminiWithoutThinkingConfig(error, Boolean(options.reasoningEffort && buildGeminiThinkingConfig(options.model, options.reasoningEffort)), emittedAnyOutput, options.signal)) {
+                console.warn('Gemini 原生接口不支持当前 thinkingConfig，已移除思考配置并降级重试一次');
+                delegatedRetry = true;
+                try {
+                    return await requestChatCompletionOnce({ ...options, _omitThinkingConfig: true }, attempt + 1);
+                } catch (retryErr) {
+                    if (retryErr && typeof retryErr === 'object') retryErr.thinkingConfigRetried = true;
+                    failure = retryErr;
+                    throw retryErr;
+                }
+            }
             failure = error;
             throw error;
         } finally {
-            if (logResponse) console.info(options.logResponse ? '[模型输出][最新一次]' : '[Gemini抗截断]', {
-                模型: options.model, 次数: attempt, 结果: failure ? failure.message : '成功',
-                响应体: rawResponse || (streamResponse ? JSON.stringify(streamResponse) : '')
-            });
+            if (logResponse && !delegatedRetry) {
+                const tag = options.logResponse ? '[模型输出][最新一次]' : '[Gemini抗截断]';
+                if (failure) {
+                    console.info(tag, {
+                        模型: options.model,
+                        次数: attempt,
+                        结果: formatSafeApiFailureSummary(failure),
+                        ...(Number.isInteger(failure.status) ? { 状态码: failure.status } : {})
+                    });
+                } else {
+                    console.info(tag, {
+                        模型: options.model,
+                        次数: attempt,
+                        结果: '成功',
+                        响应体: rawResponse || (streamResponse ? JSON.stringify(streamResponse) : '')
+                    });
+                }
+            }
             // 在业务层 JSON/模板校验之前记账；部分流式响应后中止也不会漏掉已返回的用量。
             if (receivedPayload) options.onUsage?.(result.usage, {
                 isStream: result.isStream, durationMs: Date.now() - startedAt,
@@ -407,11 +1104,30 @@
         for (let attempt = 1; ; attempt++) {
             try { return await requestChatCompletionOnce(options, attempt); }
             catch (error) {
-                if (!error.retryableEmptyToolReply || attempt >= 3 || options.signal?.aborted) throw error;
+                if (error?.thinkingConfigRetried || !error.retryableEmptyToolReply || attempt >= 3 || options.signal?.aborted) throw error;
             }
         }
     };
 
-    window.RPHubApiUtils = Object.freeze({ buildApiEndpoint, buildUserInputToolMessages });
-    window.RPHubApiClient = Object.freeze({ requestChatCompletion, requestJson });
+    window.RPHubApiUtils = Object.freeze({
+        normalizeApiFormat,
+        stripKnownApiTail,
+        resolveApiProtocol,
+        isGoogleOpenAiCompatEndpoint,
+        buildOpenAiApiRoot,
+        buildGeminiApiRoot,
+        buildApiEndpoint,
+        normalizeProtocolBaseUrl,
+        cleanGeminiModelId,
+        cleanGeminiSchema,
+        buildGeminiThinkingConfig,
+        convertOpenAiMessagesToGemini,
+        buildUserInputToolMessages
+    });
+    window.RPHubApiClient = Object.freeze({
+        requestChatCompletion,
+        requestJson,
+        requestModels,
+        requestEmbeddings
+    });
 })();
